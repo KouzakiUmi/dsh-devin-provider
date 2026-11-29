@@ -2,10 +2,11 @@
 
 ## 0.1.7
 
-- 适配 DSH Core `0.2.3-alpha.2`：`engines.dsh` 与 Core peerDependencies 改为 `^0.2.3-alpha.2`，安装器不再对当前 Core 报不兼容。
-- 修复大上下文模型的自动压缩失败：DSH `compaction-basic` 要求 `contextWindow - maxTokens > headroomTokens`（默认 65536），Devin 目录中 1M 上下文的 Fusion/新代模型输出上限接近 1M，原样声明会让压力预算为 0。输出上限默认收敛到上下文的 3/4，手工设置更大的值在有效调用时按该上限收敛并在设置页提示。
-- 模型路由注册改挂到插件 fiber 的 effect 上：宿主重新启用插件时，即使异步初始化晚于卸载，也不会遗留不可回收的 adapter 注册，避免重新启用后出现 `no adapter registered for provider "devin"`。
-- 图片请求预算对齐 DSH `0.2.2-rc.5` 起的硬上限公式：pi 路由总预算改为 32 MiB、显式声明 20 份分摊，保持每张请求图片 1 MiB 的硬上限不变。
+- 适配基准改为 DSH Core `0.2.3-alpha.2`：`engines.dsh` 与 Core peerDependencies 改为 `^0.2.3-alpha.2`。0.1.7 不再声明支持 0.2.1 / 0.2.2 宿主（含 0.2.2-rc.5，需先升级 DSH）；当前 Core 判定兼容。
+- 修复大上下文模型的自动压缩失败：DSH `compaction-basic` 要求 `contextWindow - maxTokens - headroomTokens`（默认 65536）严格大于 0，Devin 目录中 1M 上下文的 Fusion/新代模型输出上限接近 1M，原样声明会让压力预算为 0。输出上限默认收敛到 `min(上下文 3/4, 上下文 - 65537)`，手工设置更大的值在有效调用时按该上限收敛并在设置页提示；200k 上下文 / 128k 输出的既有取值不受影响。
+- 修复插件卸载与重载时的资源清理：Cordis 4.2 不再触发 `dispose` 事件，原清理逻辑自 0.1.1 起从未执行。改为 `ctx.effect` 清理，卸载时执行 `controller.dispose()`（停后台额度轮询、保活与在途请求）、清理思考签名缓存与 Gemini thought、释放旧适配器代际。
+- 模型路由注册句柄改由插件 fiber 的 `ctx.effect` 持有，与 Core `LlmRuntime` 自身的注册方式一致；异步初始化晚于卸载时不再遗留注册（Core 以 `INACTIVE_EFFECT` 拒绝迟到注册）。
+- 图片请求预算对齐 DSH `0.2.2-rc.5` 起的硬上限公式：pi 路由总预算 32 MiB、显式 20 份分摊，并直接声明内部字段 `maxImageBytes = 1 MiB`（直接构造 profile 时 `requestImageMaxBytes` 不会生效，此前依赖 Core 回退常量），保证每张请求图片上限稳定为 1 MiB。
 
 ## 0.1.6
 

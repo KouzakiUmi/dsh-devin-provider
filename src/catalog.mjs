@@ -569,13 +569,17 @@ const positiveInteger = (value) => (typeof value === 'number' && Number.isSafeIn
 // DSH 的 compaction-basic 在 contextWindow - maxTokens - headroomTokens（默认 65536）<= 0 时
 // 判定目标模型没有压力预算，自动压缩和模型切换会直接失败。Devin 目录里 1M 上下文的
 // Fusion/新代模型输出上限也接近 1M，若原样声明就会触发该限制，因此为目录声明的输出上限
-// 预留至少 1/4 上下文给消息正文。
+// 预留至少 1/4 上下文给消息正文，并保证压力预算严格大于 0。
 export const COMPLETION_CONTEXT_RATIO = 3 / 4;
+export const COMPACTION_HEADROOM_TOKENS = 65536;
 
 export function completionBudgetTokens(contextWindow) {
   const window = positiveInteger(contextWindow);
   if (window === undefined) return undefined;
-  return Math.max(1, Math.floor(window * COMPLETION_CONTEXT_RATIO));
+  return Math.max(
+    1,
+    Math.min(Math.floor(window * COMPLETION_CONTEXT_RATIO), window - COMPACTION_HEADROOM_TOKENS - 1)
+  );
 }
 
 function coreEffortsFromDevin(effortsList) {

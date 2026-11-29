@@ -91,6 +91,11 @@ test('Real DSH Core integration: DevinAdapter + PiAiAdapter + devin-wire stream'
   const resolved = await adapter.resolveModel('devin', 'gpt-6-sol');
   assert.ok(resolved.reasoning.efforts.some((e) => e.id === 'off'));
 
+  // 5. 图片请求目标：直接构造 pi profile 时 maxImageBytes 是内部字段，须显式为每图 1 MiB，
+  //    不能依赖 pi-ai 的回退常量。
+  const imageTarget = adapter.imageRequestTarget('devin', 'swe-2-1', { width: 1200, height: 800, bytes: 4096 });
+  assert.equal(imageTarget.maxImageBytes, 1048576);
+
   // 2. prepareCall + stream with explicit 'off' reasoningEffort -> maps to gpt-6-sol-none (tools disabled on gpt-6-sol)
   const prepared = await adapter.prepareCall('devin', 'gpt-6-sol');
   const chunks = [];

@@ -164,9 +164,8 @@ export function apply(ctx, config) {
   const managedAdapter = new ManagedAdapter();
   const sidekickRuns = new Map();
 
-  // 注册句柄挂在当前 fiber 的 effect 上：宿主重载插件时，即使异步初始化晚于 dispose
-  // 完成，也不会留下无法回收的 adapter 注册；否则重新启用会撞上 DUPLICATE_ADAPTER，
-  // 表现为“no adapter registered for provider devin”。
+  // 注册句柄挂在当前 fiber 的 effect 上，与 Core LlmRuntime 自身的注册方式一致：
+  // 卸载时由 fiber 回收；异步初始化晚于卸载时，迟到的注册会被 Core 以 INACTIVE_EFFECT 拒绝。
   const installRegistration = (routes) => {
     if (controller.disposed) throw new Error('Devin 模型路由未启用');
     let handle;
@@ -337,12 +336,17 @@ export function apply(ctx, config) {
     ctx.logger.error('Devin Provider 初始化失败；请在设置页查看状态');
   });
 
-  ctx.on('dispose', async () => {
+  // Cordis 4.2 不再提供 `dispose` 事件（只有 fiber effect 清理会执行），清理必须挂在 effect 上。
+  // effect 按注册逆序清理：异步注册的模型路由先释放，再做控制器与适配器代际清理。
+  ctx.effect(() => () => {
     controller.dispose();
     forgetSigTypes();
     forgetThoughts();
-    // 模型路由注册由 installRegistration 的 fiber effect 负责释放。
-    const results = await Promise.allSettled([...generations].map((held) => held.lease.dispose()));
-    if (results.some((r) => r.status === 'rejected')) ctx.logger.error('Devin 模型适配器卸载失败');
-  });
+    void Promise.allSettled([...generations].map((held) => held.lease.dispose())).then((results) => {
+      if (!results.some((result) => result.status === 'rejected')) return;
+      try {
+        ctx.logger.error('Devin 模型适配器卸载失败');
+      } catch {}
+    });
+  }, 'dsh-devin-provider: 卸载时清理控制器与适配器');
 }

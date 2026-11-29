@@ -46,12 +46,14 @@ export function createDevinAdapter(deps, config) {
     provider: route,
     displayName: input.displayName ?? 'Devin Provider',
     streamIdleTimeoutMs: 300000,
-    // DSH 0.2.2-rc.5 起 pi 路由的硬上限取 requestImageMaxBytes 与
+    // DSH 0.2.2-rc.5 起 pi 路由硬上限取 maxImageBytes 与
     // 3 × floor(maxRequestImageBytes / (4 × requestImageBudgetCount)) 的较小值；
-    // 32 MiB 总预算 + 20 份分摊正好保住每张图 1 MiB 的硬上限。
+    // 直接构造 profile 时 maxImageBytes 是内部字段（配置路径才用 requestImageMaxBytes），
+    // 两者都声明，避免回退常量漂移。32 MiB 总预算 + 20 份分摊 → 每张图 1 MiB。
     maxRequestImageBytes: 33554432,
     requestImagePixelBudget: 4194304,
     requestImageMaxBytes: 1048576,
+    maxImageBytes: 1048576,
     requestImageBudgetCount: 20,
     retryPolicy: typeof deps.resolveRetryPolicy === 'function'
       ? deps.resolveRetryPolicy(input.retryPolicy, 'Devin Provider')

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PB } from '../src/pb.mjs';
 import {
+  COMPACTION_HEADROOM_TOKENS,
   COMPLETION_CONTEXT_RATIO,
   SNAPSHOT_FAMILIES,
   SNAPSHOT_FREE,
@@ -246,11 +247,17 @@ test('为 DSH 自动压缩预留压力预算：输出上限不超过上下文 3/
   assert.equal(completionBudgetTokens(1048576), Math.floor(1048576 * COMPLETION_CONTEXT_RATIO));
   assert.equal(defaults.contextWindow, 1048576);
   assert.equal(defaults.maxTokens, completionBudgetTokens(1048576));
-  assert.ok(defaults.contextWindow - defaults.maxTokens > 65536, '须留出 compaction-basic 默认 headroom');
+  assert.ok(defaults.contextWindow - defaults.maxTokens > COMPACTION_HEADROOM_TOKENS, '须留出 compaction-basic 默认 headroom');
+
+  // 262144 边界：3/4 规则的 headroom 恰好等于 65536，不满足 Core 的严格大于，必须再收敛。
+  assert.equal(completionBudgetTokens(262144), 262144 - COMPACTION_HEADROOM_TOKENS - 1);
+  const edge = modelDefaults({ context: 262144, output: 262144 });
+  assert.ok(edge.contextWindow - edge.maxTokens > COMPACTION_HEADROOM_TOKENS);
 
   // 已保存的超限值按预算收敛，普通输出上限不受影响。
   assert.equal(effectiveModel(defaults, { maxTokens: 1000000 }).maxTokens, defaults.maxTokens);
   assert.equal(modelDefaults({ context: 200000, output: 128000 }).maxTokens, 128000);
+  assert.equal(effectiveModel(modelDefaults({ context: 200000, output: 128000 }), { maxTokens: 140000 }).maxTokens, 134463);
 
   const state = initialState();
   state.accounts.push({ id: 'a1', label: 'Main', authMode: 'api-key', credentialStored: true });
@@ -264,8 +271,8 @@ test('为 DSH 自动压缩预留压力预算：输出上限不超过上下文 3/
   const profile = profileFor(state);
   assert.ok(profile.models.some((m) => m.id === 'fusion'));
   for (const model of profile.models) {
-    assert.ok(model.maxTokens < model.contextWindow, `${model.id} 缺少消息预算`);
-    if (model.contextWindow > 300000) assert.ok(model.contextWindow - model.maxTokens > 65536, `${model.id} 缺少压缩压力预算`);
+    assert.ok(model.contextWindow > model.maxTokens, `${model.id} 缺少消息预算`);
+    assert.ok(model.contextWindow - model.maxTokens > COMPACTION_HEADROOM_TOKENS, `${model.id} 缺少压缩压力预算`);
   }
 });
 
