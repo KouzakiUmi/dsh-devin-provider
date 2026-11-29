@@ -1,7 +1,7 @@
 {
   "name": "dsh-devin-provider",
   "displayName": "Devin Provider",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "DeepSeek Harness Devin Provider: Browser PKCE / CLI / API Key auth, model catalog & per-model overrides, quota dashboard, and 5-minute prompt cache keepalive.",
   "author": "KouzakiUmi",
   "repository": {
@@ -47,7 +47,7 @@
   },
   "engines": {
     "node": ">=22.19.0",
-    "dsh": ">=0.2.1-rc.4 <0.3.0 || >=0.2.2-rc.1 <0.3.0"
+    "dsh": "^0.2.3-alpha.2"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -58,12 +58,12 @@
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.5",
     "@deepseek-ai/schemastery": "^3.18.4",
-    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.4 <0.3.0 || >=0.2.2-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-llm-pi-ai": ">=0.2.1-rc.4 <0.3.0 || >=0.2.2-rc.1 <0.3.0",
+    "@deepseek-ai/dsh-llm": "^0.2.3-alpha.2",
+    "@deepseek-ai/dsh-llm-pi-ai": "^0.2.3-alpha.2",
     "@earendil-works/pi-ai": ">=1.1.0 <2.0.0",
-    "@deepseek-ai/dsh-credentials": ">=0.2.1-rc.4 <0.3.0 || >=0.2.2-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-launch-environment": ">=0.2.1-rc.4 <0.3.0 || >=0.2.2-rc.1 <0.3.0",
-    "@deepseek-ai/dsh-typert-protocol": ">=0.2.1-rc.4 <0.3.0 || >=0.2.2-rc.1 <0.3.0"
+    "@deepseek-ai/dsh-credentials": "^0.2.3-alpha.2",
+    "@deepseek-ai/dsh-launch-environment": "^0.2.3-alpha.2",
+    "@deepseek-ai/dsh-typert-protocol": "^0.2.3-alpha.2"
   },
   "dsh": {
     "bundle": {

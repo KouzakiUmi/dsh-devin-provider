@@ -54,7 +54,7 @@ dsh plugin --profile web add "<tarball 的绝对路径>"
    - 按模型家族折叠展示（如 `swe-2`、`claude-opus-5-5`、`gpt-6-sol`），保留 `-fast`/`-priority` 等加速档位与无思考变体，并由 DSH 思考档位自动映射到对应变体 ID（含 DSH `off` ↔ Devin `none` 映射）。
    - 支持从 `GetCliModelConfigs`（及 `devin models list` 回退）同步账号实时模型目录。
    - 默认「仅显示最新代」：按插件随版本提供的厂商代际清单筛选，保留已核实的同代分支。不在 Devin 目录中的最新代不会被旧款替代；关闭开关可显示完整账号目录。筛选同时应用于聊天模型和 Fusion 搭配。
-   - 支持逐模型启用/停用，以及覆盖 `contextWindow`、`maxTokens`、`temperature`、`imageInput`、`toolsEnabled`、`reasoningEfforts` 与 `defaultReasoning`，并支持一键恢复默认。
+   - 支持逐模型启用/停用，以及覆盖 `contextWindow`、`maxTokens`、`temperature`、`imageInput`、`toolsEnabled`、`reasoningEfforts` 与 `defaultReasoning`，并支持一键恢复默认。输出上限默认不超过上下文的 3/4，为大上下文模型保留 DSH 自动压缩所需的压力预算；手工设置更大的值会在有效调用时按该上限收敛并提示。
    - **Fusion**：从官方组合中选择 Lead 和 Sidekick。Lead 需要委派时，聊天显示交接卡片，并可打开 Sidekick 子会话查看工作过程；完成后 Lead 收到报告。交接需要 DSH 的本地 `spawn` 子代理后端，且副模型须在当前模型列表启用。
 4. **5 分钟提示词缓存保活（默认关闭）**
    - 可在「设置 → Devin Provider」开启或调整保活间隔（30–299 秒，默认 285 秒）和单次对话最大保活次数（1–50 次，默认 6 次）。
@@ -76,8 +76,8 @@ dsh plugin --profile web add "<tarball 的绝对路径>"
 
 ## 使用条件
 
-- **DSH Core**：`>=0.2.1-rc.4 <0.3.0 || >=0.2.2-rc.1 <0.3.0`；`@earendil-works/pi-ai`：`>=1.1.0 <2.0.0`。兼容性以目标进程实际加载的 Core 及其导出类型为准。
-- **Node.js**：`>=22.19.0`。
+- **DSH Core**：`^0.2.3-alpha.2`；`@earendil-works/pi-ai`：`>=1.1.0 <2.0.0`。兼容性以目标进程实际加载的 Core 及其导出类型为准。
+- **Node.js**：`>=22.19.0`（DSH 0.2.3 自身要求 Node 24.22.3 或 26.13.1）。
 - **账号**：可用的 Devin 订阅；`cli` 方式需本机已用 `devin auth login` 登录。
 - 工作区验证覆盖静态检查、构建产物校验、单元测试与 Core 兼容性探针；在线推理与浏览器界面操作不在仓库 CI 覆盖范围内。
 

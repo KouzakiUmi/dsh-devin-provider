@@ -73,3 +73,13 @@
 - **代际清单**：`src/model-generations.mjs` 是默认可见性的规则源。按厂商发布证据维护最新代及同代分支；不从 Devin 的推荐标记、账号目录最高版本或名称排序推断代际。账号缺少已核实的最新代时不回退，包括只有 GLM-5.3 的目录；新发布型号需在代际清单核验后随插件更新。
 - **设置与作用域**：沿用 `hideLegacyModels`（默认 `true`）与 `setHideLegacyModels`，不迁移账号偏好。普通模型设置页、路由注册和参数默认值使用 `getModelRows()` 发出的 `legacy` 标记；Fusion 在建索引前用同一清单筛选两侧实际存在的变体。关闭开关恢复完整目录。
 - **已启用模型置顶**：设置页稳定排序；非当前代只在完整目录展示，并可从筛选空态直接切换到完整目录。
+
+## 0.1.7 适配 DSH 0.2.3-alpha.2
+
+- **适配基准**：宿主由桌面壳 2.0.24-next（DSH `0.2.2-rc.5`）升级到 2.0.25-next（DSH `0.2.3-alpha.2`，Electron 44.11.5 / Node 24.22.3）。`engines.dsh` 与五个 Core peer 依赖改为 `^0.2.3-alpha.2`；`@earendil-works/pi-ai` 仍为 `>=1.1.0 <2.0.0`（宿主实际为 `1.3.0`），`@deepseek-ai/cordis`、`@deepseek-ai/schemastery` 范围未动（实测导出兼容）。
+- **自动压缩压力预算**：DSH `compaction-basic` 要求 `contextWindow - maxTokens > headroomTokens`（默认 65536），否则判定目标模型没有压力预算，自动压缩与模型切换失败并记录 `leaving no pressure budget`。Devin 1M 上下文的 Fusion/新代模型输出上限接近 1M，原样声明必然触发；`catalog.mjs` 的 `completionBudgetTokens` 将输出上限收敛到上下文 3/4（1M → 786432），逐模型手工覆盖同样在有效调用时收敛并在设置页提示。规则源在 `src/catalog.mjs`，`modelDefaults`、`effectiveModel`、`fusionDescriptor` 共用。
+- **模型路由注册生命周期**：注册句柄改由 `ctx.effect` 持有，卸载或宿主重载时随 fiber 释放。先前手工在异步初始化末尾调用 `ctx.llm.registerAdapter` 并在 `dispose` 事件里反注册，若异步初始化晚于 dispose 会遗留注册，重新启用时撞 `DUPLICATE_ADAPTER`，表现为 `no adapter registered for provider "devin"`。
+- **图片请求预算**：DSH `0.2.2-rc.5` 起 pi 路由硬上限 = `min(requestImageMaxBytes, 3 × floor(maxRequestImageBytes / (4 × requestImageBudgetCount)))`；适配器改为总预算 32 MiB、显式 20 份分摊，保持每张图 1 MiB 硬上限。
+- **验证**：57 个测试在宿主 Electron 运行时（`ELECTRON_RUN_AS_NODE=1` + `DSH_INSTALL_DIR`）全部通过，含真实 Core 集成用例、`evaluatePluginCompatibility` 对 `0.2.3-alpha.2` 的通过判定，以及新增的插件生命周期用例（真实 `Context` + `LlmRuntime` 上启用 → 卸载 → 重新启用，断言 devin 路由注册与释放且不撞 `DUPLICATE_ADAPTER`）。另用探针核对了 `ctx.llm.registerAdapter`（含 `replace`/反注册/重复校验）、`ctx.typert.register`、`TypertRemoteService` 构造在 0.2.3-alpha.2 下均正常。真实在线推理与浏览器界面操作仍需安装后人工实测。
+- **宿主侧观察（非本插件范围）**：同一次启动日志中 `dsh-unified-router` 报 `cannot get property "root" without inject`（Cordis 4.2 用 `ctx[Context.root]` 取代 `ctx.root` 的破坏性改动），并有会话 `system/message` 事件非 JSON 可序列化导致轮次失败的错误；`dsh-kiro-provider@0.1.4` 因 `engines.dsh: 0.2.2-rc.5` 被宿主拒绝加载。排查其它插件干扰时从这三条入手。
+

@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.1.7
+
+- 适配 DSH Core `0.2.3-alpha.2`：`engines.dsh` 与 Core peerDependencies 改为 `^0.2.3-alpha.2`，安装器不再对当前 Core 报不兼容。
+- 修复大上下文模型的自动压缩失败：DSH `compaction-basic` 要求 `contextWindow - maxTokens > headroomTokens`（默认 65536），Devin 目录中 1M 上下文的 Fusion/新代模型输出上限接近 1M，原样声明会让压力预算为 0。输出上限默认收敛到上下文的 3/4，手工设置更大的值在有效调用时按该上限收敛并在设置页提示。
+- 模型路由注册改挂到插件 fiber 的 effect 上：宿主重新启用插件时，即使异步初始化晚于卸载，也不会遗留不可回收的 adapter 注册，避免重新启用后出现 `no adapter registered for provider "devin"`。
+- 图片请求预算对齐 DSH `0.2.2-rc.5` 起的硬上限公式：pi 路由总预算改为 32 MiB、显式声明 20 份分摊，保持每张请求图片 1 MiB 的硬上限不变。
+
 ## 0.1.6
 
 - 默认仅显示各厂商已发布的最新代及同代分支，不再按 Devin 推荐标记过滤。若 Devin 尚未提供最新代（例如 GLM‑5.4），不会用旧款补位。

@@ -46,9 +46,13 @@ export function createDevinAdapter(deps, config) {
     provider: route,
     displayName: input.displayName ?? 'Devin Provider',
     streamIdleTimeoutMs: 300000,
-    maxRequestImageBytes: 20971520,
+    // DSH 0.2.2-rc.5 起 pi 路由的硬上限取 requestImageMaxBytes 与
+    // 3 × floor(maxRequestImageBytes / (4 × requestImageBudgetCount)) 的较小值；
+    // 32 MiB 总预算 + 20 份分摊正好保住每张图 1 MiB 的硬上限。
+    maxRequestImageBytes: 33554432,
     requestImagePixelBudget: 4194304,
     requestImageMaxBytes: 1048576,
+    requestImageBudgetCount: 20,
     retryPolicy: typeof deps.resolveRetryPolicy === 'function'
       ? deps.resolveRetryPolicy(input.retryPolicy, 'Devin Provider')
       : { mode: 'normal', maxRetries: 5 }

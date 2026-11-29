@@ -2,10 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PB } from '../src/pb.mjs';
 import {
+  COMPLETION_CONTEXT_RATIO,
   SNAPSHOT_FAMILIES,
   SNAPSHOT_FREE,
   SNAPSHOT_IMAGES,
   SNAPSHOT_PRICES,
+  completionBudgetTokens,
   effectiveModel,
   fastModelMap,
   getModelRows,
@@ -237,6 +239,34 @@ test('per-model defaults, overrides, and profileFor filtering', () => {
   const eff = effectiveModel(d, { maxTokens: 8000 });
   assert.equal(eff.maxTokens, 8000);
   assert.equal(eff.imageInput, true);
+});
+
+test('为 DSH 自动压缩预留压力预算：输出上限不超过上下文 3/4', () => {
+  const defaults = modelDefaults({ context: 1048576, output: 1000000 });
+  assert.equal(completionBudgetTokens(1048576), Math.floor(1048576 * COMPLETION_CONTEXT_RATIO));
+  assert.equal(defaults.contextWindow, 1048576);
+  assert.equal(defaults.maxTokens, completionBudgetTokens(1048576));
+  assert.ok(defaults.contextWindow - defaults.maxTokens > 65536, '须留出 compaction-basic 默认 headroom');
+
+  // 已保存的超限值按预算收敛，普通输出上限不受影响。
+  assert.equal(effectiveModel(defaults, { maxTokens: 1000000 }).maxTokens, defaults.maxTokens);
+  assert.equal(modelDefaults({ context: 200000, output: 128000 }).maxTokens, 128000);
+
+  const state = initialState();
+  state.accounts.push({ id: 'a1', label: 'Main', authMode: 'api-key', credentialStored: true });
+  state.activeAccountId = 'a1';
+  state.modelSettings.a1 = { 'swe-2-1': { contextWindow: 1048576, maxTokens: 1000000 } };
+  const row = getModelRows(state, 'a1').find((r) => r.id === 'swe-2-1');
+  assert.ok(row.effective.maxTokens < 1048576);
+  assert.match(row.settingsWarning ?? '', /自动压缩预留空间/);
+
+  state.fusion.a1 = { lead: 'claude-opus-5-5', leadEffort: 'medium', sidekick: 'swe-2-1', sidekickEffort: 'medium' };
+  const profile = profileFor(state);
+  assert.ok(profile.models.some((m) => m.id === 'fusion'));
+  for (const model of profile.models) {
+    assert.ok(model.maxTokens < model.contextWindow, `${model.id} 缺少消息预算`);
+    if (model.contextWindow > 300000) assert.ok(model.contextWindow - model.maxTokens > 65536, `${model.id} 缺少压缩压力预算`);
+  }
 });
 
 test('getModelRows sorts enabled models first and marks legacy models; profileFor filters legacy models by default', () => {

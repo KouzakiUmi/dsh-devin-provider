@@ -164,6 +164,24 @@ export function apply(ctx, config) {
   const managedAdapter = new ManagedAdapter();
   const sidekickRuns = new Map();
 
+  // 注册句柄挂在当前 fiber 的 effect 上：宿主重载插件时，即使异步初始化晚于 dispose
+  // 完成，也不会留下无法回收的 adapter 注册；否则重新启用会撞上 DUPLICATE_ADAPTER，
+  // 表现为“no adapter registered for provider devin”。
+  const installRegistration = (routes) => {
+    if (controller.disposed) throw new Error('Devin 模型路由未启用');
+    let handle;
+    ctx.effect(() => {
+      handle = ctx.llm.registerAdapter(routes, managedAdapter);
+      registration = handle;
+      return () => {
+        if (registration === handle) registration = undefined;
+        handle();
+      };
+    }, 'dsh-devin-provider: 模型路由注册');
+    if (!handle) throw new Error('Devin 模型路由注册失败');
+    return handle;
+  };
+
   async function refreshAdapters() {
     if (controller.disposed) return;
     let nextGeneration;
@@ -241,7 +259,7 @@ export function apply(ctx, config) {
       currentGeneration = nextGeneration;
       try {
         if (registration) registration.replace(routes);
-        else registration = ctx.llm.registerAdapter(routes, managedAdapter);
+        else installRegistration(routes);
       } catch (error) {
         currentGeneration = previous;
         throw error;
@@ -323,7 +341,7 @@ export function apply(ctx, config) {
     controller.dispose();
     forgetSigTypes();
     forgetThoughts();
-    if (registration) registration();
+    // 模型路由注册由 installRegistration 的 fiber effect 负责释放。
     const results = await Promise.allSettled([...generations].map((held) => held.lease.dispose()));
     if (results.some((r) => r.status === 'rejected')) ctx.logger.error('Devin 模型适配器卸载失败');
   });

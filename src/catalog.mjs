@@ -566,6 +566,18 @@ export async function fetchCliModelConfigs(key, server, fetchImpl = fetch, signa
 
 const positiveInteger = (value) => (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined);
 
+// DSH 的 compaction-basic 在 contextWindow - maxTokens - headroomTokens（默认 65536）<= 0 时
+// 判定目标模型没有压力预算，自动压缩和模型切换会直接失败。Devin 目录里 1M 上下文的
+// Fusion/新代模型输出上限也接近 1M，若原样声明就会触发该限制，因此为目录声明的输出上限
+// 预留至少 1/4 上下文给消息正文。
+export const COMPLETION_CONTEXT_RATIO = 3 / 4;
+
+export function completionBudgetTokens(contextWindow) {
+  const window = positiveInteger(contextWindow);
+  if (window === undefined) return undefined;
+  return Math.max(1, Math.floor(window * COMPLETION_CONTEXT_RATIO));
+}
+
 function coreEffortsFromDevin(effortsList) {
   if (!Array.isArray(effortsList) || !effortsList.length) return false;
   const out = {};
@@ -583,7 +595,11 @@ export function defaultReasoningFor(effortsMap, declared = null) {
 
 export function modelDefaults(entry) {
   const contextWindow = positiveInteger(entry?.context) ?? 200000;
-  const maxTokens = Math.min(contextWindow, positiveInteger(entry?.output) ?? 128000);
+  const maxTokens = Math.min(
+    contextWindow,
+    positiveInteger(entry?.output) ?? 128000,
+    completionBudgetTokens(contextWindow)
+  );
   const reasoningEfforts = coreEffortsFromDevin(entry?.efforts);
   const imageInput = entry?.image === true;
   return {
@@ -600,7 +616,8 @@ export function effectiveModel(defaults, settings = {}) {
   const effective = { ...defaults };
   if (settings.contextWindow !== undefined) effective.contextWindow = settings.contextWindow;
   if (settings.maxTokens !== undefined) effective.maxTokens = settings.maxTokens;
-  else if (effective.maxTokens > effective.contextWindow) effective.maxTokens = effective.contextWindow;
+  const maxTokensLimit = completionBudgetTokens(effective.contextWindow);
+  if (maxTokensLimit !== undefined && effective.maxTokens > maxTokensLimit) effective.maxTokens = maxTokensLimit;
   if (settings.reasoningEfforts !== undefined) effective.reasoningEfforts = settings.reasoningEfforts;
   if (settings.temperature !== undefined) effective.temperature = settings.temperature;
   if (settings.imageInput !== undefined) effective.imageInput = settings.imageInput;
@@ -687,10 +704,9 @@ export function getModelRows(state, accountId) {
     if (typeof settings.defaultReasoning === 'string' && settings.defaultReasoning !== effective.defaultReasoning) {
       warnings.push(`已保存的默认思考档位 ${settings.defaultReasoning} 不在当前目录中；暂不强制该档位，请重新选择。`);
     }
-    if (settings.maxTokens !== undefined && effective.maxTokens > effective.contextWindow) {
-      const saved = effective.maxTokens;
-      effective.maxTokens = effective.contextWindow;
-      warnings.push(`已保存的最大输出 ${saved} 大于目录上下文 ${effective.contextWindow}：有效调用按上下文收敛，原设置保留，请按需下调或恢复默认。`);
+    const completionBudget = completionBudgetTokens(effective.contextWindow);
+    if (settings.maxTokens !== undefined && completionBudget !== undefined && settings.maxTokens > completionBudget) {
+      warnings.push(`已保存的最大输出 ${settings.maxTokens} 超过为自动压缩预留空间后的上限 ${completionBudget}：有效调用按上限收敛，原设置保留，请按需下调或恢复默认。`);
     }
     return {
       id: entry.id,
@@ -745,8 +761,12 @@ export function fusionCatalogOf(state, accountId) {
 
 function fusionDescriptor(selection, families) {
   const lead = families.flatMap((f) => f.models).find((m) => m?.id === selection.leadUid);
-  const contextWindow = lead?.context || 200000;
-  const maxTokens = Math.min(contextWindow, lead?.output || 128000);
+  const contextWindow = positiveInteger(lead?.context) ?? 200000;
+  const maxTokens = Math.min(
+    contextWindow,
+    positiveInteger(lead?.output) ?? 128000,
+    completionBudgetTokens(contextWindow)
+  );
   return {
     id: FUSION_MODEL_ID,
     name: 'Fusion',

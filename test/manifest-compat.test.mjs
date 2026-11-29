@@ -11,7 +11,7 @@ const CORE_PEERS = [
   '@deepseek-ai/dsh-launch-environment',
   '@deepseek-ai/dsh-typert-protocol'
 ];
-const CORE_RANGE = '>=0.2.1-rc.4 <0.3.0 || >=0.2.2-rc.1 <0.3.0';
+const CORE_RANGE = '^0.2.3-alpha.2';
 const PI_AI_RANGE = '>=1.1.0 <2.0.0';
 
 function parse(version) {
@@ -28,14 +28,34 @@ function compare(a, b) {
 }
 
 function comparator(raw) {
-  const match = /^(>=|<=|>|<|=)?(.+)$/.exec(raw);
+  const match = /^(>=|<=|>|<|=|\^|~)?(.+)$/.exec(raw);
   return { op: match[1] || '=', version: parse(match[2]) };
+}
+
+// 展开 ^ / ~ 前缀，只覆盖本插件声明的 0.x 版本写法（^0.2.3-alpha.2 → >=0.2.3-alpha.2 <0.3.0）。
+function expand(comparators) {
+  const out = [];
+  for (const part of comparators) {
+    if (part.op === '^') {
+      const { tuple } = part.version;
+      const upper = tuple[0] === 0
+        ? `${tuple[0]}.${tuple[1] + 1}.0`
+        : `${tuple[0] + 1}.0.0`;
+      out.push({ op: '>=', version: part.version }, { op: '<', version: parse(upper) });
+    } else if (part.op === '~') {
+      const { tuple } = part.version;
+      out.push({ op: '>=', version: part.version }, { op: '<', version: parse(`${tuple[0]}.${tuple[1] + 1}.0`) });
+    } else {
+      out.push(part);
+    }
+  }
+  return out;
 }
 
 function satisfies(version, range, { includePrerelease = false } = {}) {
   const candidate = parse(version);
   return range.split('||').some((clause) => {
-    const parts = clause.trim().split(/\s+/).map(comparator);
+    const parts = expand(clause.trim().split(/\s+/).map(comparator));
     if (
       !includePrerelease &&
       candidate.pre !== null &&
@@ -56,17 +76,17 @@ function satisfies(version, range, { includePrerelease = false } = {}) {
   });
 }
 
-test('DSH Core peerDependencies cover verified host versions including 0.2.2-rc.3', () => {
+test('DSH Core peerDependencies cover the running 0.2.3-alpha.2 host', () => {
   assert.equal(manifest.engines?.dsh, CORE_RANGE);
   for (const name of CORE_PEERS) {
     assert.equal(manifest.peerDependencies[name], CORE_RANGE, name);
   }
-  for (const version of ['0.2.1-rc.4', '0.2.1', '0.2.2-rc.1', '0.2.2-rc.3', '0.2.2']) {
+  for (const version of ['0.2.3-alpha.2', '0.2.3-rc.1', '0.2.3', '0.2.9']) {
     for (const opts of [{}, { includePrerelease: true }]) {
       assert.ok(satisfies(version, CORE_RANGE, opts), `${version} ${JSON.stringify(opts)}`);
     }
   }
-  assert.ok(!satisfies('0.2.0', CORE_RANGE));
+  assert.ok(!satisfies('0.2.2-rc.5', CORE_RANGE));
   assert.ok(!satisfies('0.3.0', CORE_RANGE));
 });
 
