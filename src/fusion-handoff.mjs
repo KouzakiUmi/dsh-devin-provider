@@ -10,14 +10,14 @@ const text = (value) => [{ type: 'text', text: value }];
 export function registerFusionHandoff(ctx, { live, resolveCredential, runs, fetchImpl = fetch }) {
   const lifetime = new AbortController();
   const pending = new Set();
+  const selectionOf = agent => agent?.model?.current?.() ?? agent?.options;
   const enabled = (agent, modelSelection) => {
+    if (lifetime.signal.aborted || modelSelection?.provider !== ROUTE_ID || modelSelection.model !== FUSION_MODEL_ID
+      || runs.has(agent.id) || !live(agent.id)?.fusion) return false;
     const backendInfo = ctx.subagents.getProvider(backend);
-    const current = live(agent.id);
-    return !lifetime.signal.aborted && modelSelection?.provider === ROUTE_ID && modelSelection.model === FUSION_MODEL_ID
-      && !runs.has(agent.id) && Boolean(current?.fusion)
-      && backendInfo?.capabilities.agentOptions === true && backendInfo.capabilities.depthLimit === true;
+    return backendInfo?.capabilities.agentOptions === true && backendInfo.capabilities.depthLimit === true;
   };
-  const dispose = ctx.tools.register({
+  const definition = {
     name: toolName,
     description: 'Hand off a bounded implementation, routine investigation, or verification task to the configured Devin Fusion Sidekick, then wait for its report. As Lead, retain planning, difficult decisions, and final review. Give the Sidekick a self-contained brief; it starts in a fresh session in your working directory.',
     parameters: { type: 'object', additionalProperties: false, required: ['message'], properties: {
@@ -35,7 +35,7 @@ export function registerFusionHandoff(ctx, { live, resolveCredential, runs, fetc
       ? 'Fusion：Sidekick 交接未完成' : `Fusion：Sidekick 已完成${result.meta?.model ? ` · ${result.meta.model}` : ''}` }),
     async execute(args, exec) {
       const parent = exec.agent;
-      const selection = parent?.model?.current() ?? parent?.options;
+      const selection = selectionOf(parent);
       if (!parent || !enabled(parent, selection)) throw new Error('当前会话未启用 Devin Fusion Sidekick');
       const message = typeof args?.message === 'string' ? args.message.trim() : '';
       if (!message || message.length > 32000) throw new Error('Sidekick 简报须为 1 到 32000 个字符');
@@ -91,6 +91,15 @@ export function registerFusionHandoff(ctx, { live, resolveCredential, runs, fetc
         pending.delete(parent.id);
       }
     }
-  }, { when: ({ agent, modelSelection }) => enabled(agent, modelSelection) });
+  };
+  const offeredTo = agent => agent === undefined || enabled(agent, selectionOf(agent));
+  const dispose = typeof ctx.tools.setRoot === 'function'
+    // Alpha 3 asks the included source for each model step and again at dispatch.
+    // Resolve against current state so route, provider and account changes take effect immediately.
+    ? ctx.tools.include({
+        get: (name, agent) => name === toolName && offeredTo(agent) ? definition : undefined,
+        getAll: agent => offeredTo(agent) ? [definition] : []
+      })
+    : ctx.tools.register(definition, { when: ({ agent, modelSelection }) => enabled(agent, modelSelection) });
   return () => { lifetime.abort(); dispose(); };
 }

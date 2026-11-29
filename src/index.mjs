@@ -288,7 +288,8 @@ export function apply(ctx, config) {
   controller.onChange = queueRoutingUpdate;
 
   ctx.inject(['tools', 'subagents'], (scope) => {
-    if (typeof scope.tools.resolve !== 'function' || typeof scope.subagents.startActivation !== 'function') return;
+    const hasToolRegistry = typeof scope.tools.setRoot === 'function';
+    if ((!hasToolRegistry && typeof scope.tools.resolve !== 'function') || typeof scope.subagents.startActivation !== 'function') return;
     scope.effect(() => registerFusionHandoff(scope, {
       runs: sidekickRuns,
       resolveCredential: (owner) => controller.resolveCredential(owner),

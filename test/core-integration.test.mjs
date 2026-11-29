@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 
 // This test runs under DSH_NODE_EXECUTABLE with ELECTRON_RUN_AS_NODE=1 and DSH_INSTALL_DIR set,
 // exercising real @deepseek-ai/dsh-llm, @deepseek-ai/dsh-llm-pi-ai, and @earendil-works/pi-ai.
-const hasDshRuntime = Boolean(process.env.DSH_INSTALL_DIR && process.versions.electron);
+const hasDshRuntime = Boolean(process.env.DSH_INSTALL_DIR);
 
 if (hasDshRuntime) {
   const anchorUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
@@ -202,9 +202,10 @@ test('Real DSH Core integration: DevinAdapter + PiAiAdapter + devin-wire stream'
   assert.equal(boot.evaluatePluginCompatibility(devinPkg, {}, runtimeVersion), undefined);
 });
 
-test('Real DSH Core registers the raw Fusion Sidekick tool schema and resolves it only for Fusion', { skip: !hasDshRuntime }, async () => {
+test('Alpha 2 Core resolves the raw Fusion Sidekick tool schema only for Fusion', { skip: !hasDshRuntime }, async (t) => {
   const { Context } = await import('@deepseek-ai/cordis');
   const { ToolsService } = await import('@deepseek-ai/dsh-tools');
+  if (typeof ToolsService?.prototype?.resolve !== 'function') return t.skip('requires the Alpha 2 tool resolver');
   const { registerFusionHandoff } = await import('../src/fusion-handoff.mjs');
   const root = new Context();
   const { SystemPrompt } = await import('@deepseek-ai/dsh-system-prompt');
