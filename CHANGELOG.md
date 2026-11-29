@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.1.8
+
+- 恢复 DSH `0.2.3-alpha.3` 中 Fusion 会话的 Sidekick 委派入口。工具注册按会话当前路由和可用副模型判断，兼容 Alpha 2 的注册接口。
+
 ## 0.1.7
 
 - 适配基准改为 DSH Core `0.2.3-alpha.2`：`engines.dsh` 与 Core peerDependencies 改为 `^0.2.3-alpha.2`。0.1.7 不再声明支持 0.2.1 / 0.2.2 宿主（含 0.2.2-rc.5，需先升级 DSH）；当前 Core 判定兼容。
