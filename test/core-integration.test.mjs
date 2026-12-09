@@ -213,8 +213,10 @@ test('Alpha 2 Core resolves the raw Fusion Sidekick tool schema only for Fusion'
   const tools = new ToolsService(root);
   const parent = { id: 'test-agent' };
   const unregister = registerFusionHandoff({ tools, subagents: {
-    getProvider: () => ({ capabilities: { agentOptions: true, depthLimit: true } })
-  } }, { live: () => ({ fusion: {} }), runs: new Map(), resolveCredential: () => undefined });
+    getProvider: () => ({ capabilities: { agentOptions: true, depthLimit: true } }), resolveMaxDepth: () => 1, startActivation: () => {}
+  } }, { live: () => ({ fusion: { sidekickUid: 'swe-2-1-medium' }, profile: {
+    families: [{ uid: 'swe-2-1', models: [{ id: 'swe-2-1-medium' }] }], models: [{ id: 'swe-2-1' }]
+  } }), runs: new Map(), resolveCredential: () => undefined });
   try {
     for (const model of ['fusion', 'swe-2-1']) {
       const step = await tools.resolve({ agent: parent, modelSelection: { provider: 'devin', model }, signal: new AbortController().signal });
@@ -225,4 +227,42 @@ test('Alpha 2 Core resolves the raw Fusion Sidekick tool schema only for Fusion'
       } finally { step.dispose(); }
     }
   } finally { unregister(); }
+});
+
+test('当前 Core 回放保留实际快速 UID；会话美元估算独立于 Core 的 token-only 用量流', { skip: !hasDshRuntime }, async () => {
+  const { LlmAdapter, LlmError, resolveRetryPolicy } = await import('@deepseek-ai/dsh-llm');
+  const { PiAiAdapter } = await import('@deepseek-ai/dsh-llm-pi-ai');
+  const { AssistantMessageEventStream, InMemoryCredentialStore, calculateCost } = await import('@earendil-works/pi-ai');
+  const { DEFAULT_SERVER, PB, fields, dec, frame } = await import('../src/pb.mjs');
+  const { initialState } = await import('../src/state.mjs');
+  const { getModelRows, profileFor } = await import('../src/catalog.mjs');
+  const { createDevinAdapter } = await import('../src/devin-adapter.mjs');
+  const { createRecentUsage } = await import('../src/recent-usage.mjs');
+  const state = initialState();
+  state.activeAccountId = 'fixture';
+  state.accounts.push({id:'fixture',authMode:'api-key',label:'Fixture'});
+  const profile = profileFor(state);
+  profile.pricingByUid = {'swe-2-1-medium-lightning': {input:5,output:25,cache:{read:0.5},source:'remote'}};
+  const seen = createRecentUsage();
+  const fetchImpl = async (url, {body}) => {
+    assert.ok(url.endsWith('/GetChatMessage'));
+    const uid = fields(body.subarray(5)).find(f => f.num === 21);
+    assert.equal(dec.decode(uid.data), 'swe-2-1-medium-lightning');
+    return new Response(frame(new PB().str(3,'OK').varint(5,1).bytes(7,new PB().varint(2,1000).varint(3,1000)).done()));
+  };
+  const adapter = createDevinAdapter({LlmAdapter,LlmError,PiAiAdapter,AssistantMessageEventStream,InMemoryCredentialStore,calculateCost,resolveRetryPolicy}, {
+    profile, facts:new Map(getModelRows(state,'fixture').map(r=>[r.id,r])), fetchImpl,
+    resolveCredential:async()=>({key:'fixture',server:DEFAULT_SERVER}), resolveFastMode:()=>true,
+    onRequestUsage: sample=>seen.record(sample)
+  });
+  try {
+    const chunks=[];
+    for await (const chunk of adapter.stream({provider:'devin',model:'swe-2-1',reasoningEffort:'medium',sessionId:'offline-session',
+      messages:[{role:'user',content:[{type:'text',text:'fixture'}]}]})) chunks.push(chunk);
+    assert.equal(chunks.find(c=>c.type==='usage')?.usage?.totalTokens,2000);
+    const { estimatedUsd, ...record } = seen.get('offline-session');
+    assert.deepEqual(record, {model:'swe-2-1',responseModel:'swe-2-1-medium-lightning',pricingState:'estimated'});
+    assert.ok(Math.abs(estimatedUsd - 0.03) < 1e-12);
+    assert.equal(chunks.find(c=>c.type==='finish')?.replayState?.response?.responseModel, 'swe-2-1-medium-lightning');
+  } finally { adapter.dispose(); }
 });

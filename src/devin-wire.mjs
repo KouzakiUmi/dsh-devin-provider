@@ -1,7 +1,9 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ASSIGN_MODEL_RPC, CHAT_RPC, PB, dec, failure, fields, frame, frames, inID, metadata, outID, rpcHeaders } from './pb.mjs';
 import { isClaude, variantFor } from './catalog.mjs';
-import { keepaliveKey, keepaliveSettings, scheduleKeepalive, stopKeepalive } from './keepalive.mjs';
+import { parseFusionRoute } from './fusion-routes.mjs';
+import { beginKeepaliveRequest, keepaliveKey, keepaliveSettings, scheduleKeepalive } from './keepalive.mjs';
+import { emptyPiCost, requestPricing } from './pricing.mjs';
 
 const USER = 1;
 const ASSISTANT = 2;
@@ -377,7 +379,8 @@ export function buildFromPiContext(model, context, options, uid, key, { toolsEna
           if (text) own.push(take({ role: ASSISTANT, text, calls: [] }));
         } else if (b?.type === 'toolCall' && b.name) {
           calls.push({ id: inID(b.id), name: b.name, args: JSON.stringify(b.arguments ?? {}) });
-        } else if (b?.type === 'thinking' && claude && typeof b.thinkingSignature === 'string' && b.thinkingSignature) {
+        } else if (b?.type === 'thinking' && claude && (!m.responseModel || isClaude(m.responseModel))
+          && typeof b.thinkingSignature === 'string' && b.thinkingSignature) {
           if (thought) own.push(take({ role: ASSISTANT, text: '', calls: [] }));
           thought = {
             text: typeof b.thinking === 'string' ? b.thinking : '',
@@ -613,7 +616,10 @@ export async function* events(it, uid = '', offeredToolNames = null) {
   let stop = 0;
   let said = 0;
   const own = { calls: [], text: '', signature: '', type: '' };
-  const usage = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 };
+  const counters = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 };
+  const counterFields = { 2: 'input', 3: 'output', 4: 'cacheWrite', 5: 'cacheRead' };
+  let reported = false;
+  let invalidUsage = false;
   const harmony = createHarmonyFilter(offeredToolNames);
 
   function* emitFiltered(items) {
@@ -686,27 +692,14 @@ export async function* events(it, uid = '', offeredToolNames = null) {
         stop = x.n;
       } else if (x.num === 7 && x.wire === 2) {
         for (const g of fields(x.data)) {
-          if (g.wire !== 0 || !g.n) continue;
-          if (g.num === 2) usage.input = g.n;
-          else if (g.num === 3) usage.output = g.n;
-          else if (g.num === 4) usage.cacheWrite = g.n;
-          else if (g.num === 5) usage.cacheRead = g.n;
-        }
-      } else if (x.num === 28 && x.wire === 2) {
-        // fusionUsage: responseDimensionGroups -> pricing/usage
-        const groups = [];
-        for (const g of fields(x.data)) {
-          if (g.wire === 2) {
-            const s = dec.decode(g.data);
-            try {
-              const parsed = JSON.parse(s);
-              if (parsed?.pricing) {
-                usage.pricing = { ...usage.pricing, ...parsed.pricing };
-              }
-            } catch {}
-          }
+          const name = counterFields[g.num];
+          if (!name) continue;
+          if (g.wire !== 0 || !Number.isSafeInteger(g.n) || g.n < 0) { invalidUsage = true; continue; }
+          reported = true;
+          counters[name] = g.n;
         }
       }
+      // Field 28 contains response dimension groups, not a trusted JSON USD price.
     }
   }
   yield* emitFiltered(harmony.flush());
@@ -717,10 +710,10 @@ export async function* events(it, uid = '', offeredToolNames = null) {
   if (own.signature && isGemini(uid) && (own.type || 'gemini') === 'gemini') {
     rememberThought(own, { signature: own.signature, type: own.type || 'gemini', model: uid });
   }
-  if (!usage.output) usage.output = Math.floor((said + 3) / 4);
+  const totalTokens = counters.input + counters.output + counters.cacheRead + counters.cacheWrite;
   yield {
     stop: tools >= 0 || stop === 10 ? 'tool_calls' : stop === 3 ? 'length' : 'stop',
-    tokens: usage
+    ...(reported && !invalidUsage && Number.isSafeInteger(totalTokens) ? { tokens: { ...counters, totalTokens } } : {})
   };
 }
 
@@ -751,12 +744,15 @@ function parseArgsWithError(raw) {
   }
 }
 
-// ── Fusion 路由（Lead 和 Sidekick 独立分配，Host 管理交接）────────────────────────
-// 照抄本机 Devin CLI：组合路由 uid `fusion-<leadUid>-sidekick-<sidekickUid>`，
-// 先经 AssignModel（unary proto）解析出 lead 的 modelUid 与授权 JWT，
-// GetChatMessage 再以 lead uid + field 26 JWT + 同一 cascadeId 发出。
+// Adaptive 与 Fusion Lead 均通过 AssignModel 获取具体 UID 和授权。Fusion Sidekick
+// 由交接工具独立分配：使用子会话的实际 UID、cascadeId，不复制 Lead 的 JWT。
 export const FUSION_MODEL_ID = 'fusion';
 export const isFusion = (id) => String(id ?? '').toLowerCase() === FUSION_MODEL_ID;
+const isAdaptive = (id) => String(id ?? '').toLowerCase() === 'adaptive';
+// The verified CLI 3000.16.16 Adaptive entry uses this exact AssignModel UID.
+// Do not turn a display label, a different virtual route, or an opaque token into GetChatMessage's model.
+const physicalUid = (uid) => typeof uid === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/.test(uid)
+  && !/^(?:adaptive|fusion)(?:$|[-:/])|^(?:cog_|devin-session-token|eyJ)|^(?:__proto__|constructor|prototype)$/i.test(uid);
 function lastUserPromptText(context) {
   const msgs = context?.messages ?? [];
   for (let i = msgs.length - 1; i >= 0; i--) {
@@ -770,19 +766,26 @@ function lastUserPromptText(context) {
 }
 
 export async function assignModel({ key, server, routerUid, cascadeId, promptText, sidekick = false, fetchImpl = fetch, signal }) {
+  const kind = isAdaptive(routerUid) ? 'Adaptive' : 'Fusion';
+  const supported = routerUid === 'adaptive' ? !sidekick : parseFusionRoute(routerUid);
+  if (!supported) {
+    throw Object.assign(new Error('不支持的 Devin 模型分配路由'), { status: 400 });
+  }
   const req = new PB().bytes(1, metadata(key).done()).str(2, routerUid).str(3, cascadeId);
   if (sidekick) req.str(6, routerUid);
   else req.bytes(5, new PB().str(1, '').varint(2, USER).str(3, promptText || '').done());
   const res = await fetchImpl(server + ASSIGN_MODEL_RPC, {
     method: 'POST',
     headers: { 'Content-Type': 'application/proto', 'Connect-Protocol-Version': '1', Authorization: 'Basic ' + key },
+    redirect: 'error',
     body: req.done(),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000)
   });
   const buf = new Uint8Array(await res.arrayBuffer());
   if (!res.ok) {
     const err = failure(res.status, dec.decode(buf).slice(0, 1 << 16));
-    throw Object.assign(new Error(err.message), { status: err.status });
+    // Only expose the status, never an upstream body that might echo the prompt or a JWT.
+    throw Object.assign(new Error(`${kind} 分配请求被服务拒绝（HTTP ${err.status}）`), { status: err.status });
   }
   let modelUid = '';
   let jwt = '';
@@ -793,7 +796,9 @@ export async function assignModel({ key, server, routerUid, cascadeId, promptTex
       else if (g.num === 2 && g.wire === 2) modelUid = dec.decode(g.data);
     }
   }
-  if (!modelUid || !jwt) throw Object.assign(new Error('Fusion 分配失败：服务端未返回模型与授权'), { status: 502 });
+  if (!physicalUid(modelUid) || !jwt.trim() || modelUid === jwt || modelUid === key) {
+    throw Object.assign(new Error(`${kind} 分配失败：服务端未返回有效的实际模型与授权`), { status: 502 });
+  }
   return { modelUid, jwt };
 }
 
@@ -812,7 +817,11 @@ export function streamDevinChat({
   toolsEnabled = true,
   requestedEffort,
   keepaliveConfig,
+  canKeepalive = () => true,
   fusionConfig,
+  adaptive,
+  pricingByUid,
+  onRequestUsage,
   sidekickRun,
   fastMode = false,
   fetchImpl = fetch
@@ -832,23 +841,29 @@ export function streamDevinChat({
         cacheRead: 0,
         cacheWrite: 0,
         totalTokens: 0,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+        // Required finite pi-ai shape. It is never the source for billing or DSH usage.
+        cost: emptyPiCost()
       },
       stopReason: 'stop',
       timestamp: Date.now()
     };
 
+    let keepaliveTicket;
+    let key = '';
+    let assignmentJwt = '';
     const failStream = (status, message) => {
       const aborted = options?.signal?.aborted === true;
       output.stopReason = aborted ? 'aborted' : 'error';
-      output.errorMessage = status ? `${status} ${message}` : message;
+      let safe = String(message);
+      for (const secret of [key, assignmentJwt]) if (secret) safe = safe.split(secret).join('[REDACTED]');
+      output.errorMessage = status ? `${status} ${safe}` : safe;
       stream.push({ type: 'error', reason: output.stopReason, error: output });
       stream.end();
     };
 
     try {
       const cred = await resolveCredential();
-      const key = cred?.key;
+      key = cred?.key;
       const server = cred?.server;
       if (!key) return failStream(401, 'Devin 尚未登录');
       if (sidekickRun?.providerServer && sidekickRun.providerServer !== server) {
@@ -857,29 +872,52 @@ export function streamDevinChat({
 
       const ka = keepaliveSettings(keepaliveConfig);
       const kaId = ka.enabled ? keepaliveKey(context, options) : '';
-      if (kaId) stopKeepalive(kaId);
+      if (kaId) keepaliveTicket = beginKeepaliveRequest(kaId);
 
-      const fast = typeof fastMode === 'function' ? Boolean(await fastMode(options)) : Boolean(fastMode);
+      const adaptiveRequest = isAdaptive(model.id);
+      const fast = !adaptiveRequest && !sidekickRun
+        && (typeof fastMode === 'function' ? Boolean(await fastMode(options)) : Boolean(fastMode));
       const effort = requestedEffort !== undefined ? requestedEffort : options?.reasoning;
-      let uid = variantFor(families, model.id, effort, { fast });
+      let uid;
+      let priceUid;
       let cascadeId = '';
-      let assignmentJwt = '';
       if (sidekickRun) {
+        if (adaptiveRequest || isFusion(model.id)) return failStream(400, 'Sidekick 必须使用独立分配的具体模型');
         ({ modelUid: uid, cascadeId } = sidekickRun);
-      } else if (isFusion(model.id)) {
-        const selection = typeof fusionConfig === 'function' ? await fusionConfig(options) : fusionConfig;
-        const routerUid = ((selection?.fastMode || fast) && selection?.fastRouteUid) || selection?.routeUid;
-        if (!routerUid) return failStream(400, '当前目录暂无可用的 Fusion 搭配');
+        if (!physicalUid(uid) || !cascadeId) return failStream(400, '缺少有效的 Fusion Sidekick 分配，请重新交接');
+      } else if (adaptiveRequest || isFusion(model.id)) {
+        const kind = adaptiveRequest ? 'Adaptive' : 'Fusion';
+        let routerUid;
+        let expectedLead;
+        if (adaptiveRequest) {
+          if (adaptive?.routerUid !== 'adaptive') return failStream(400, '当前账号目录没有已验证的 Adaptive 路由，请刷新模型目录');
+          // This is a billable router in its own right, not the ordinary list price of the assigned model.
+          priceUid = routerUid = adaptive.routerUid;
+        } else {
+          const selection = typeof fusionConfig === 'function' ? await fusionConfig(options) : fusionConfig;
+          const fastRequested = selection?.fastMode || fast;
+          // A stale session-wide Fast preference must not strand an otherwise valid
+          // pairing. Select its exact listed fast UID if available, else its listed
+          // standard UID. An assignment failure for either is terminal (no retry as standard).
+          routerUid = (fastRequested && selection?.fastRouteUid) || selection?.routeUid;
+          expectedLead = parseFusionRoute(routerUid)?.lead.uid;
+          if (!expectedLead) return failStream(400, '当前目录暂无可用的 Fusion 搭配');
+        }
         cascadeId = randomUUID();
         let assignment;
         try {
           assignment = await assignModel({ key, server, routerUid, cascadeId, promptText: lastUserPromptText(context), fetchImpl, signal: options?.signal });
         } catch (e) {
-          return failStream(e?.status || 502, `Fusion 模型分配失败：${e?.message || String(e)}`);
+          return failStream(e?.status || 502, `${kind} 模型分配失败；未改用其他模型。请检查当前账号权限或刷新目录`);
         }
+        if (expectedLead && assignment.modelUid !== expectedLead) return failStream(502, 'Fusion 返回了与所选搭配不同的 Lead；请刷新模型目录');
         uid = assignment.modelUid;
         assignmentJwt = assignment.jwt;
+      } else {
+        uid = variantFor(families, model.id, effort, { fast });
       }
+      if (!physicalUid(uid)) return failStream(400, '未能解析具体的 Devin 模型 UID；不会以路由名称直接请求模型');
+      priceUid ??= uid;
       const claude = isClaude(uid);
       const { bytes, makePing, offeredToolNames } = buildFromPiContext(model, context, options, uid, key, { toolsEnabled, cascadeId, assignmentJwt });
       const body = frame(bytes);
@@ -891,6 +929,7 @@ export function streamDevinChat({
           method: 'POST',
           headers: rpcHeaders(key, body),
           body,
+          redirect: 'error',
           signal: options?.signal
         });
       } catch (e) {
@@ -912,6 +951,7 @@ export function streamDevinChat({
       if (first.done) return failStream(502, '回复中断：连接提前结束');
       if (first.value.end) {
         const err = failure(200, dec.decode(first.value.data));
+        await fr.return?.().catch(() => {});
         return failStream(err.status < 300 ? 502 : err.status, err.status < 300 ? '空回复' : err.message);
       }
 
@@ -923,6 +963,9 @@ export function streamDevinChat({
         return failStream(head.value.error.status, head.value.error.message);
       }
 
+      // Keep the requested model for pi/DSH replay matching. responseModel is the
+      // supported provider-native concrete UID that DSH 0.2.3 retains in replayState.
+      output.responseModel = uid;
       stream.push({ type: 'start', partial: output });
 
       let openKind = '';
@@ -1008,19 +1051,31 @@ export function streamDevinChat({
         }
         if (e.stop) {
           closeOpen();
-          const t = e.tokens ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-          output.usage = {
-            input: t.input,
-            output: t.output,
-            cacheRead: t.cacheRead,
-            cacheWrite: t.cacheWrite,
-            totalTokens: t.input + t.output + t.cacheRead + t.cacheWrite,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
-          };
-          try { calculateCost(model, output.usage); } catch {}
+          const tokens = e.tokens;
+          const pricing = requestPricing({ pricingByUid, priceUid, tokens, calculateCost });
+          if (tokens) output.usage = { ...tokens, cost: pricing.cost?.total !== undefined
+            ? { ...pricing.cost, totalFromProvider: false } : emptyPiCost() };
           output.stopReason = e.stop === 'tool_calls' ? 'toolUse' : e.stop === 'length' ? 'length' : 'stop';
-          if (ka.enabled && kaId && (t.cacheRead > 0 || t.cacheWrite > 0)) {
-            scheduleKeepalive({ id: kaId, interval: ka.interval, max: ka.max }, key, server, makePing(), sentAt, fetchImpl);
+          if (keepaliveTicket?.current() && (tokens?.cacheRead > 0 || tokens?.cacheWrite > 0)) {
+            // Repeat at dispatch: file/env credentials or the selected account can
+            // change after scheduling without having received an update event yet.
+            const stillAuthorized = async () => {
+              try {
+                if (!canKeepalive()) return false;
+                const current = await resolveCredential();
+                return canKeepalive() && current?.key === key && current?.server === server;
+              } catch { return false; }
+            };
+            if (await stillAuthorized() && keepaliveTicket.current()) {
+              scheduleKeepalive({ id: kaId, interval: ka.interval, max: ka.max, stillAuthorized }, key, server, makePing(), sentAt, fetchImpl);
+            }
+          }
+          if (onRequestUsage) {
+            const sessionId = typeof options?.sessionId === 'string' && options.sessionId.trim();
+            const record = { ...(sessionId ? { sessionId } : {}), model: model.id, responseModel: uid, priceUid,
+              ...(tokens ? { tokens: { ...tokens } } : {}), ...pricing };
+            // Optional local observation cannot turn a successful answer into a failure.
+            try { Promise.resolve(onRequestUsage(record)).catch(() => {}); } catch {}
           }
           stream.push({ type: 'done', reason: output.stopReason, message: output });
           stream.end();
@@ -1034,6 +1089,8 @@ export function streamDevinChat({
       stream.end();
     } catch (error) {
       failStream(502, error instanceof Error ? error.message : String(error));
+    } finally {
+      keepaliveTicket?.release();
     }
   })();
 

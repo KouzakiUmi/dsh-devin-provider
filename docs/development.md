@@ -85,4 +85,4 @@ git push origin v<version>
 
 ## 验证范围
 
-仓库 CI 与本地脚本覆盖：静态检查、构建产物校验、单元测试、Core 兼容性探针。Core 兼容性探针使用目标进程实际加载的 `@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-llm-pi-ai` 与 `@earendil-works/pi-ai`；当前验证基准为 DSH `0.2.3-alpha.3`（pi-ai `1.3.0`），同时保留 Alpha 2 的 Fusion 工具注册路径。设置 `DSH_INSTALL_DIR` 指向目标安装目录，用该宿主支持的 Node 执行测试。若用 Electron 执行测试，还需设置 `ELECTRON_RUN_AS_NODE=1`。CI 未设置安装目录时跳过 Core 探针。在线推理与浏览器界面操作不在 CI 覆盖范围内。
+仓库 CI 与本地脚本覆盖：静态检查、构建产物校验、单元测试、Core 兼容性探针。Core 探针使用目标安装中的 `@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-llm-pi-ai` 与 `@earendil-works/pi-ai`。0.1.9 的本地基准为 DSH `0.2.3-alpha.4`（pi-ai `1.8.0`），仍保留 Alpha 2 的 Fusion 工具注册路径。设置 `DSH_INSTALL_DIR` 指向目标安装目录，用宿主相同的 Node 运行测试；如用 Electron 则设置 `ELECTRON_RUN_AS_NODE=1`。CI 未设置安装目录时跳过 Core 探针。在线推理与浏览器人工操作不在 CI 覆盖范围内；真实账号测试和正式发布须分别授权。

@@ -3,12 +3,12 @@ import { ROUTE_ID } from './state.mjs';
 
 const keyFor = (provider, model) => `${provider}\0${model}`;
 
-export function captureModelDefaults(state) {
+export function captureModelDefaults(state, resolvedRows) {
   const defaults = new Map();
   if (state.enabled === false || !state.activeAccountId) return defaults;
   if (!state.accounts.some((a) => a.id === state.activeAccountId)) return defaults;
   const hideLegacy = state.settings?.hideLegacyModels !== false;
-  for (const row of getModelRows(state, state.activeAccountId)) {
+  for (const row of resolvedRows ?? getModelRows(state, state.activeAccountId)) {
     if (!row.enabled || (hideLegacy && row.legacy)) continue;
     const value = {};
     if (row.effective.temperature !== undefined) value.temperature = row.effective.temperature;

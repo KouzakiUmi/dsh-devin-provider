@@ -18,12 +18,13 @@ export async function exchangeCode(code, verifier, redirect, { server = DEFAULT_
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const res = await fetchImpl(server + EXCHANGE_RPC, {
     method: 'POST',
+    redirect: 'error',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ code, code_verifier: verifier, redirect_uri: redirect }),
     signal: combined
   });
+  if (!res.ok) throw new Error(`Devin token 交换失败：HTTP ${res.status}`);
   const text = await res.text();
-  if (!res.ok) throw new Error(`Devin token 交换失败：HTTP ${res.status} ${text.slice(0, 200)}`);
   let r = {};
   try {
     r = JSON.parse(text);

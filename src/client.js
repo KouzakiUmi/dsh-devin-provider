@@ -31,11 +31,31 @@ const AUTH_MODE_LABELS = {
   reference: 'DSH 凭据引用名'
 };
 
-const CATALOG_SOURCE_LABELS = {
-  'local-snapshot': '本地快照',
-  remote: 'Devin 远程接口',
-  cli: 'devin CLI'
-};
+const zhText = (zh) => zh;
+const accountCatalogSource = (source) => source === 'remote' || source === 'cli';
+const isAdaptive = (model) => model?.type === 'adaptive' || model?.id === 'adaptive';
+const imageConfirmed = (model) => model?.imageInputSupported === true && accountCatalogSource(model.imageSource);
+
+function sourceLabel(source, text) {
+  switch (source) {
+    case 'remote': return text('上次账号目录（Devin 接口）', 'Last account catalog (Devin API)');
+    case 'cli': return text('上次账号目录（Devin CLI）', 'Last account catalog (Devin CLI)');
+    case 'local-snapshot': return text('内置参考（非账号目录）', 'Built-in reference (not an account catalog)');
+    case 'legacy-cache': return text('旧版缓存（来源未核实）', 'Older cache (source unverified)');
+    case 'invalid-cache': return text('缓存不可读', 'Unreadable cache');
+    default: return text('来源未知', 'Unknown source');
+  }
+}
+
+function catalogDescription(catalog, text) {
+  const verifiedSource = accountCatalogSource(catalog?.source);
+  const time = catalog?.updatedAt ? ` · ${formatTime(catalog.updatedAt)}` : '';
+  const source = sourceLabel(catalog?.source, text);
+  return `${source}${time} · ` + (verifiedSource
+    ? text('目录列出不等于当前有调用权限。', 'A listing does not guarantee access now. ')
+    : text('尚未确认此账号的模型权限。', 'Model access for this account is unconfirmed. '))
+    + text('价格以美元/100 万 token 计；未报价不代表免费。', 'Prices are USD per million tokens. A missing price is not free.');
+}
 
 const LOGIN_STATE_LABELS = {
   idle: '尚未开始登录。',
@@ -202,6 +222,7 @@ const CLIENT_STYLES = `
 .ddp-model-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex:1 1 220px;min-width:0}
 .ddp-model-toggle{display:flex;align-items:center;gap:10px;flex:1 1 auto;min-width:0;cursor:pointer}.ddp-model-name{font-size:13px;font-weight:560;overflow-wrap:anywhere}
 .ddp-model-tags{display:flex;gap:5px;flex-wrap:wrap;margin-top:4px}.ddp-model-tag{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:10.5px;line-height:1.5;white-space:nowrap;background:var(--ddp-surface-2);opacity:.88}
+.ddp-model-tag.ddp-price{display:inline-block;max-width:100%;white-space:normal;overflow-wrap:anywhere}
 .ddp-model-tag[data-tone=accent]{color:var(--ddp-accent);background:color-mix(in srgb,var(--ddp-accent) 13%,transparent);opacity:1}
 .ddp-model-tag[data-tone=success]{color:var(--ddp-ok);background:color-mix(in srgb,var(--ddp-ok) 13%,transparent);opacity:1}
 .ddp-model-tag[data-tone=warn]{color:var(--ddp-warn-text);background:color-mix(in srgb,var(--ddp-warn) 14%,transparent);opacity:1}
@@ -352,8 +373,7 @@ function resetCountdown(value, now) {
 }
 
 function formatPercent(value) {
-  const rounded = Math.round(Number(value) * 10) / 10;
-  return Number.isFinite(rounded) ? String(rounded) : '0';
+  return String(Math.round(value * 10) / 10);
 }
 
 function formatTokenCount(value) {
@@ -369,8 +389,10 @@ function formatTokenCount(value) {
   return String(value);
 }
 
-function accountName(account) {
-  return account?.displayName || account?.label || account?.id || '未知账号';
+function accountName(account, text = zhText) {
+  if (account?.authMode === 'cli') return account.cliArchived
+    ? text('旧 CLI 卡', 'Archived CLI card') : text('本机 CLI 当前登录', 'Current local CLI login');
+  return account?.displayName || account?.label || account?.id || text('未知账号', 'Unknown account');
 }
 
 function normalizeLogin(value) {
@@ -441,18 +463,70 @@ function SectionHeading({ title, description, action }) {
 
 // ── 额度展示 ─────────────────────────────────────────────────────────────────
 
+function hasRate(value) {
+  return Number.isFinite(value) && value >= 0;
+}
+
 function fmtUsd(value) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
-  return `$${Number(value.toFixed(4))}`;
+  return `$${Number(value.toPrecision(7))}`;
 }
 
-function formatCostTriple(cost) {
-  if (!cost || typeof cost !== 'object') return '';
-  return `${fmtUsd(cost.input)} / ${fmtUsd(cost.cache?.read ?? 0)} / ${fmtUsd(cost.output)}`;
+function PriceTag({ model, catalogSource, fast = false, text }) {
+  const prefix = fast ? `⚡ ${model.fastLabel || model.fastTier}` : text('标准', 'Standard');
+  const cost = fast ? model.fastCost : model.cost;
+  const source = (fast ? model.fastCostSource : model.costSource) ?? catalogSource;
+  const state = fast ? model.fastPricingState : model.pricingState;
+  if (fast ? model.fastPricingConflict : model.pricingConflict) return h('span', { className: 'ddp-model-tag ddp-price', 'data-tone': 'warn' },
+    `${prefix} · ${text('目录免费标记与报价冲突，费用未知', 'Free flag conflicts with listed rates; cost unknown')}`);
+  const mixed = fast ? model.fastMixedCost : model.mixedCost;
+  const free = fast ? model.fastFree : model.free;
+  const mixedFree = fast ? model.fastMixedFree : model.mixedFree;
+  const confirmed = accountCatalogSource(source) && Boolean(state);
+  const labels = [];
+  if (state === 'mixed' || mixed) labels.push(text('各档报价不一', 'Rates vary by variant'));
+  if (mixedFree && confirmed) labels.push(text('部分档位明确免费', 'Some variants listed as free'));
+  // 旧快照即使标了 source:remote，也可能将内置免费表混入账号目录；没有费用证据时不沿用那个标记。
+  if (!labels.length && free === true && confirmed && state === 'reported') {
+    return h(ModelTag, { tone: 'success', title: sourceLabel(source, text) }, `${prefix}${text('免费', ' free')}`);
+  }
+  const rates = [
+    [text('输入', 'input'), cost?.input], [text('缓存读', 'cache read'), cost?.cache?.read],
+    [text('缓存写', 'cache write'), cost?.cache?.write], [text('输出', 'output'), cost?.output]
+  ];
+  if (state !== 'unknown' && rates.some(([, n]) => hasRate(n))) {
+    for (const [label, n] of rates) if (hasRate(n)) labels.push(`${label} ${fmtUsd(n)}`);
+    if (state === 'partial' || rates.some(([, n]) => !hasRate(n))) {
+      labels.push(text('部分未报价', 'Partial rates'));
+    }
+    if (!confirmed || source !== catalogSource) labels.unshift(sourceLabel(!state && accountCatalogSource(source) ? 'legacy-cache' : source, text));
+  }
+  if (state === 'partial' && !labels.length) labels.push(text('仅部分变体有报价', 'Only some variants have rates'));
+  if (!labels.length) labels.push(text('价格未知', 'Price unknown'));
+  return h('span', { className: 'ddp-model-tag ddp-price', 'data-tone': fast ? 'warn' : 'muted' }, `${prefix} · ${labels.join(' · ')}`);
 }
 
-function QuotaWindows({ quota }) {
-  const windows = Array.isArray(quota?.windows) ? quota.windows : [];
+function RecentUsage({ usage, session = false, text }) {
+  if (!usage || typeof usage !== 'object') return null;
+  const model = usage.model || '';
+  const responseModel = usage.responseModel && usage.responseModel !== model ? usage.responseModel : '';
+  const usd = usage.estimatedUsd ?? usage.cost?.total;
+  const state = usage.pricingState;
+  const amount = (state === 'estimated' || state === 'free') && hasRate(usd)
+    ? `${text('估算', 'Estimate')} ${fmtUsd(usd)}` : text('费用未知', 'Cost unknown');
+  const label = session ? text('本会话最近一次有记录的调用', 'Last recorded request in this session')
+    : text('当前账号最近一次有记录的调用（本宿主运行期间）', 'Last recorded request for this account since host start');
+  const origin = usage.source ? sourceLabel(usage.source, text) : '';
+  return h('p', { style: style.muted }, `${label}：${[model, responseModel && `${text('实际模型', 'Response model')} ${responseModel}`, amount, origin].filter(Boolean).join(' · ')}${text('（非账单、非累计）', ' (not a bill or a running total)')}`);
+}
+
+function windowPercent(w) {
+  const valid = (n) => Number.isFinite(n) && n >= 0 && n <= 100;
+  const remaining = valid(w.remainingPercent) ? w.remainingPercent : valid(w.usedPercent) ? 100 - w.usedPercent : null;
+  return { remaining, used: valid(w.usedPercent) ? w.usedPercent : remaining === null ? null : 100 - remaining };
+}
+
+function QuotaWindows({ quota, text = zhText }) {
+  const windows = Array.isArray(quota?.windows) ? quota.windows.filter((w) => w && typeof w === 'object') : [];
   const hasTickingReset = windows.some((w) => {
     const t = resetEpoch(w?.resetsAt);
     return t !== null && t > Date.now();
@@ -479,9 +553,13 @@ function QuotaWindows({ quota }) {
   if (quota.state === 'error') return h(StatusBanner, { tone: 'danger', icon: '×', title: '额度读取失败', subtitle: quota.error || '请稍后重试。' });
   if (quota.state === 'loading' && !windows.length) return h('p', { style: style.muted }, '正在后台拉取额度，请稍候…');
 
-  const worstUsed = windows.length ? Math.max(...windows.map((w) => Math.min(100, Math.max(0, Number(w.usedPercent) || 0)))) : 0;
-  const bannerTone = worstUsed >= 95 ? 'danger' : worstUsed >= 75 ? 'warn' : 'ok';
-  const bannerTitle = !windows.length ? '账号可用' : worstUsed >= 95 ? '额度即将耗尽' : worstUsed >= 75 ? '用量偏高' : '额度充足';
+  const reported = windows.map((w) => windowPercent(w).used).filter((n) => n !== null);
+  const worstUsed = reported.length ? Math.max(...reported) : null;
+  const bannerTone = worstUsed >= 95 ? 'danger' : worstUsed >= 75 ? 'warn' : 'muted';
+  const bannerTitle = !reported.length ? text('额度余量未报告', 'Quota remaining not reported')
+    : worstUsed >= 95 ? text('已报告窗口接近用尽', 'A reported window is nearly exhausted')
+    : worstUsed >= 75 ? text('已报告窗口用量偏高', 'High usage in a reported window')
+    : text('已报告的额度窗口', 'Reported quota windows');
   const metaParts = [
     quota.identity?.plan ? `套餐 ${quota.identity.plan}` : null,
     quota.overageBalance ? `超额余额 ${quota.overageBalance}` : null,
@@ -491,27 +569,30 @@ function QuotaWindows({ quota }) {
   return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
     h(StatusBanner, {
       tone: bannerTone,
-      icon: bannerTone === 'ok' ? '✓' : bannerTone === 'warn' ? '!' : '×',
+      icon: bannerTone === 'danger' ? '×' : bannerTone === 'warn' ? '!' : 'i',
       title: bannerTitle,
-      subtitle: metaParts.join(' · ') || '实时额度窗口'
+      subtitle: metaParts.join(' · ')
     }),
-    quota.staleReason ? h(Notice, { tone: 'warn', role: 'status' }, `显示上次持久化额度缓存（最近后台同步失败：${quota.staleReason}）`) : null,
+    quota.staleReason ? h(Notice, { tone: 'warn', role: 'status' }, `显示上次持久化额度缓存（最近后台同步失败：${describeError(quota.staleReason)}）`) : null,
+    quota.stale && !quota.staleReason ? h('p', { style: style.muted }, text('显示上次额度缓存，不是当前读数。', 'Showing a previous quota snapshot, not a current reading.')) : null,
     windows.length
       ? h('div', { className: 'ddp-quota-grid' },
         windows.map((w, idx) => {
-          const used = Math.min(100, Math.max(0, Number(w.usedPercent) || 0));
-          const remaining = Math.min(100, Math.max(0, Number(w.remainingPercent) ?? (100 - used)));
-          const tone = remaining <= 10 ? 'error' : remaining <= 25 ? 'tight' : remaining <= 50 ? 'warn' : 'ok';
+          const { used, remaining } = windowPercent(w);
+          const tone = remaining === null ? 'muted' : remaining <= 10 ? 'error' : remaining <= 25 ? 'tight' : remaining <= 50 ? 'warn' : 'ok';
+          const usage = used === null ? text('已用量未报告', 'Usage not reported') : `已用 ${formatPercent(used)}%`;
+          const detail = hasRate(w.detail?.limit) ? `${hasRate(w.detail.used) ? `已用 ${w.detail.used} / ` : text('上限 ', 'Limit ')}${w.detail.limit} ${w.detail.unit || ''}` : usage;
           return h('div', { key: w.kind || idx, className: 'ddp-quota-window', 'data-tone': tone },
             h('div', { className: 'ddp-quota-line' },
               h('div', null,
                 h('span', { className: 'ddp-quota-name' }, w.label || w.kind),
                 h('div', { style: { fontSize: 11.5, opacity: 0.62, fontVariantNumeric: 'tabular-nums' } },
-                  w.detail ? `已用 ${w.detail.used} / ${w.detail.limit} ${w.detail.unit}` : `已用 ${formatPercent(used)}%`)),
+                  detail)),
               h('span', { className: 'ddp-quota-value' },
-                h('span', { className: 'ddp-quota-percent' }, `${formatPercent(remaining)}%`),
-                h('span', { style: style.muted }, '剩余'))),
-            h('div', { className: 'ddp-quota-track' },
+                remaining === null ? h('span', { style: style.muted }, text('剩余未报告', 'Remaining not reported'))
+                  : h('span', { className: 'ddp-quota-percent' }, `${formatPercent(remaining)}%`),
+                remaining === null ? null : h('span', { style: style.muted }, '剩余'))),
+            remaining === null ? null : h('div', { className: 'ddp-quota-track' },
               h('div', { className: 'ddp-quota-fill', style: { width: `${formatPercent(remaining)}%` } })),
             h('div', { className: 'ddp-quota-meta' },
               w.resetsAt
@@ -521,7 +602,7 @@ function QuotaWindows({ quota }) {
                 ? h('span', null, `不含免费模型（${w.notModels.length} 个变体）`)
                 : null));
         }))
-      : h('p', { style: style.muted }, '账号未返回每日/每周配额窗口（可能是按量或团队无限制套餐）。'),
+      : h('p', { style: style.muted }, text('上游没有返回额度窗口，无法判断剩余额度。', 'No quota windows were returned; the remaining allowance is unknown.')),
     quota.refreshing ? h('p', { style: style.muted }, '后台刷新中，已先行展示本地持久化缓存…') : null,
     quota.freeModelsNote ? h('p', { style: style.muted }, quota.freeModelsNote) : null);
 }
@@ -701,7 +782,8 @@ function CapacitySlider({ choices, value, label, disabled, onChange }) {
   );
 }
 
-function ModelSettingsEditor({ model, draft, error, fieldErrors, disabled, onChange, onSave, onCancel }) {
+function ModelSettingsEditor({ model, draft, error, fieldErrors, disabled, onChange, onSave, onCancel, text }) {
+  const adaptive = isAdaptive(model);
   const tiers = draftTiers(draft, model);
   const presetAvail = thinkingPresetAvailability(model);
   const selectedDefault = draft?.defaultReasoning ?? 'inherit';
@@ -761,9 +843,11 @@ function ModelSettingsEditor({ model, draft, error, fieldErrors, disabled, onCha
       fieldErrors?.temperature ? h('p', { role: 'alert', style: style.error }, fieldErrors.temperature) : null),
     capacityRow('contextWindow', MODEL_FIELD_LABELS.contextWindow),
     capacityRow('maxTokens', MODEL_FIELD_LABELS.maxTokens),
-    capCheckbox('imageInput', '允许图片输入'),
+    adaptive && !imageConfirmed(model)
+      ? h('p', { style: style.muted }, text('Adaptive 路由未声明支持图片，不能手动开启。', 'Image input cannot be enabled unless the Adaptive router explicitly lists support.'))
+      : capCheckbox('imageInput', '允许图片输入'),
     capCheckbox('toolsEnabled', '允许工具调用'),
-    h('div', { className: 'ddp-section' },
+    adaptive ? h('p', { style: style.muted }, text('Adaptive 的模型和思考档位由上游决定，不提供手动档位或快速开关。', 'Adaptive assigns the model and reasoning upstream; there are no manual effort or fast controls.')) : h('div', { className: 'ddp-section' },
       h('strong', { style: { fontSize: 12 } }, '思考档位预设与映射'),
       h('div', { className: 'ddp-actions' },
         THINKING_PRESETS.map((p) => {
@@ -808,39 +892,43 @@ function ModelSettingsEditor({ model, draft, error, fieldErrors, disabled, onCha
       h('button', { type: 'button', style: style.btn, disabled, onClick: onCancel }, '取消')));
 }
 
-function ModelRow({ model, disabled, editor, draftError, fieldErrors, onToggle, onOpenEditor, onCloseEditor, onChangeDraft, onSave, onReset }) {
+function imageLabel(model, text) {
+  if (isAdaptive(model) && !imageConfirmed(model)) return model.imageInputSupported === false && accountCatalogSource(model.imageSource)
+    ? text('目录标为纯文本', 'Catalog lists text only') : text('图片能力未确认', 'Image support unconfirmed');
+  if (model.settings?.imageInput === false) return text('图片输入已关闭', 'Image input turned off');
+  if (model.settings?.imageInput === true) return text('手动允许图片', 'Image input enabled manually');
+  if (accountCatalogSource(model.imageSource) && typeof model.imageInputSupported === 'boolean') {
+    return model.imageInputSupported ? text('目录声明支持图片', 'Catalog lists image input') : text('目录标为纯文本', 'Catalog lists text only');
+  }
+  return text('图片能力未确认', 'Image support unconfirmed');
+}
+
+function ModelRow({ model, catalogSource, text = zhText, disabled, editor, draftError, fieldErrors, onToggle, onOpenEditor, onCloseEditor, onChangeDraft, onSave, onReset }) {
   const enabled = model?.enabled !== false;
   const editing = editor?.modelId === model?.id;
   const values = model?.effective ?? model?.defaults ?? {};
-  const hasOverrides = Object.keys(model?.settings ?? {}).length > 0;
+  const hasOverrides = Object.keys(model?.settings ?? {}).some((key) => key !== 'enabled');
+  const adaptive = isAdaptive(model);
   return h('div', { className: 'ddp-row', 'data-disabled': enabled ? 'false' : 'true' },
     h('div', { className: 'ddp-row-copy' },
       h('div', { className: 'ddp-chip-row' },
         h('span', { className: 'ddp-model-name', title: model?.id }, model?.name || model?.id),
-        model?.free
-          ? h(ModelTag, { tone: 'success' }, '免费')
-          : model?.mixedFree ? h(ModelTag, null, '部分免费') : null,
+        adaptive ? h(ModelTag, null, text('上游动态路由', 'Upstream router')) : null,
         model?.legacy ? h(ModelTag, null, '非当前代') : null,
         hasOverrides ? h(ModelTag, { tone: 'accent' }, '已调参') : null,
         !enabled ? h(ModelTag, { tone: 'warn' }, '已停用') : null),
       h('div', { className: 'ddp-model-id' }, model?.id ?? ''),
+      adaptive ? h('p', { style: style.muted }, `${sourceLabel(model.source ?? catalogSource, text)} · ${model.cached ? text('沿用此前的 Adaptive 记录。', 'Using an earlier Adaptive entry. ') : ''}${text('由 Devin 按请求分配实际模型。计费取决于账号方案，不能套用底层模型标价。', 'Devin assigns the model per request. Pricing depends on the account plan, not the assigned model’s list price.')}`) : null,
       h('div', { className: 'ddp-model-tags' },
-        h(ModelTag, { tone: values.imageInput ? 'accent' : 'muted' }, values.imageInput ? '视觉' : '纯文本'),
-        h(ModelTag, { tone: values.reasoningEfforts ? 'accent' : 'muted' }, values.reasoningEfforts ? `思考 (${Object.keys(values.reasoningEfforts).join('/')})` : '无思考档位'),
-        h(ModelTag, null, `上下文 ${formatTokenCount(values.contextWindow)}`),
-        h(ModelTag, null, `输出 ${formatTokenCount(values.maxTokens)}`),
-        values.defaultReasoning ? h(ModelTag, { tone: 'accent' }, `默认 ${values.defaultReasoning}`) : null,
+        h(ModelTag, null, imageLabel(model, text)),
+        adaptive ? h(ModelTag, null, text('思考档位由上游决定', 'Upstream selects effort'))
+          : h(ModelTag, { tone: values.reasoningEfforts ? 'accent' : 'muted' }, values.reasoningEfforts ? `思考 (${Object.keys(values.reasoningEfforts).join('/')})` : '无思考档位'),
+        h(ModelTag, null, `${adaptive ? text('本地上下文上限', 'Local context limit') : '上下文'} ${formatTokenCount(values.contextWindow)}`),
+        h(ModelTag, null, `${adaptive ? text('本地输出上限', 'Local output limit') : '输出'} ${formatTokenCount(values.maxTokens)}`),
+        !adaptive && values.defaultReasoning ? h(ModelTag, { tone: 'accent' }, `默认 ${values.defaultReasoning}`) : null,
         values.toolsEnabled === false ? h(ModelTag, { tone: 'warn' }, '工具已停用') : null,
-        model?.free
-          ? h(ModelTag, { tone: 'success' }, '标准免费')
-          : model?.cost
-            ? h(ModelTag, null, `标准 ${formatCostTriple(model.cost)}/1M`)
-            : model?.mixedFree
-              ? h(ModelTag, null, '部分档位免费')
-              : model?.mixedCost ? h(ModelTag, null, '标准变体计费') : null,
-        model?.fastTier
-          ? h(ModelTag, { tone: 'warn' }, model.fastCost ? `⚡ ${model.fastLabel} ${formatCostTriple(model.fastCost)}/1M` : `⚡ ${model.fastLabel}${model.fastMixedCost ? ' · 变体计费' : ''}`)
-          : null)),
+        h(PriceTag, { model, catalogSource, text }),
+        !adaptive && model.fastTier ? h(PriceTag, { model, catalogSource, fast: true, text }) : null)),
     h('div', { className: 'ddp-model-actions' },
       hasOverrides || !enabled
         ? h('button', { type: 'button', style: style.btn, disabled, onClick: () => onReset(model) }, enabled ? '恢复默认' : '恢复默认并启用')
@@ -854,7 +942,7 @@ function ModelRow({ model, disabled, editor, draftError, fieldErrors, onToggle, 
     model?.settingsWarning ? h('p', { role: 'alert', style: { ...style.warn, flexBasis: '100%' } }, model.settingsWarning) : null,
     editing
       ? h(ModelSettingsEditor, {
-        model, draft: editor.draft, error: draftError, fieldErrors, disabled,
+        model, draft: editor.draft, error: draftError, fieldErrors, disabled, text,
         onChange: onChangeDraft, onSave: () => onSave(model), onCancel: onCloseEditor
       })
       : null);
@@ -862,7 +950,7 @@ function ModelRow({ model, disabled, editor, draftError, fieldErrors, onToggle, 
 
 // ── 缓存保活与服务设置 ────────────────────────────────────────────────────────
 
-function SettingsCard({ settings, disabled, onSave }) {
+function SettingsCard({ settings, disabled, onSave, text = zhText }) {
   const initial = settings?.cacheKeepalive ?? { enabled: false, intervalSec: 285, maxPings: 6 };
   const [enabled, setEnabled] = react.useState(Boolean(initial.enabled));
   const [intervalSec, setIntervalSec] = react.useState(String(initial.intervalSec ?? 285));
@@ -898,7 +986,7 @@ function SettingsCard({ settings, disabled, onSave }) {
   return h('section', { className: 'ddp-group', 'aria-label': '缓存保活与高级设置' },
     h(SectionHeading, {
       title: '提示词缓存保活（5 分钟）与服务连接',
-      description: '开启后在回复结束按间隔自动发 max_tokens=1 续命请求（按缓存读取计费），默认关闭。',
+      description: text('开启后在回复结束按间隔发送 max_tokens=1 保活请求，可能产生费用。默认关闭。', 'When enabled, a max_tokens=1 keepalive is sent after a reply at the selected interval. It may incur charges. Off by default.'),
       action: h('div', { className: 'ddp-actions' },
         h('button', {
           type: 'button', style: style.btn, disabled,
@@ -935,12 +1023,14 @@ function SettingsCard({ settings, disabled, onSave }) {
       h('div', { className: 'ddp-row' },
         h('div', { className: 'ddp-row-copy' },
           h('span', { className: 'ddp-row-title' }, '全局 API 服务地址（可选）'),
-          h('span', { className: 'ddp-row-sub' }, '留空使用 https://server.codeium.com；填写后账号凭据将发送至该地址')),
+          h('span', { className: 'ddp-row-sub' }, text('默认 https://server.codeium.com。已绑定的 Key / PKCE 不会迁移；本机 CLI 卡跟随 CLI 地址。', 'Default: https://server.codeium.com. Bound keys and PKCE logins do not migrate. The CLI card follows the CLI server.'))),
         h('input', {
-          type: 'text', style: { ...style.input, width: 'min(100%, 280px)' }, value: serverUrl, disabled,
+          type: 'text', style: { ...style.input, width: 'min(100%, 280px)' }, value: serverUrl, disabled, 'aria-label': '全局 API 服务地址',
           placeholder: 'https://server.codeium.com',
           onChange: (e) => setServerUrl(e.target.value)
         }))),
+    serverUrl.trim() !== String(settings?.serverUrl ?? '').trim() ? h(Notice, { tone: 'warn', role: 'status' },
+      text('更改前请确认你信任新地址。使用全局地址的凭据引用将在新地址发送同一引用的凭据，旧目录与额度将清除。要迁移已绑定的 Key，请为新地址重新输入密钥；PKCE 请新建账号并登录。', 'Only use a server you trust. Credential references that inherit the global server will send the referenced secret there; their old catalogs and quotas are cleared. To migrate a bound key, enter it again for the new server. For PKCE, create an account and sign in again.')) : null,
     localError ? h(Notice, { tone: 'error', role: 'alert' }, localError) : null);
 }
 
@@ -961,10 +1051,12 @@ function draftFromAccount(account) {
   };
 }
 
-function AccountForm({ editor, busy, onChangeDraft, onSave, onCancel }) {
+function AccountForm({ editor, busy, onChangeDraft, onSave, onCancel, text }) {
   const isNew = editor.mode === 'new';
   const draft = editor.draft;
   const disabled = busy !== null;
+  const cli = draft.authMode === 'cli';
+  const bindingChanged = !isNew && (draft.server.trim() !== (editor.original?.server ?? '') || draft.authMode !== editor.original?.authMode);
   return h('div', { className: 'ddp-editor' },
     h('strong', { style: { fontSize: 13 } }, isNew ? '手动添加 Devin 账号' : `编辑账号：${draft.id}`),
     h('div', { className: 'ddp-fields' },
@@ -992,20 +1084,27 @@ function AccountForm({ editor, busy, onChangeDraft, onSave, onCancel }) {
           h('option', { value: 'api-key' }, 'API Key / Session Token（安全存入 DSH 凭据存储）'),
           h('option', { value: 'reference' }, 'DSH 凭据引用名（环境变量 / .credentials.yaml）'),
           h('option', { value: 'oauth' }, '浏览器 PKCE 登录'),
-          h('option', { value: 'cli' }, '本机 devin CLI credentials.toml'))),
+          editor.original?.authMode === 'cli' ? h('option', { value: 'cli' }, text('本机 Devin CLI 登录', 'Local Devin CLI login')) : null)),
       h('label', { style: style.field },
-        h('span', { style: style.label }, '自定义服务地址（可选）'),
+        h('span', { style: style.label }, cli ? text('CLI 服务地址（只读）', 'CLI server (read only)') : '自定义服务地址（可选）'),
         h('input', {
-          type: 'text', style: style.input, value: draft.server, disabled,
-          placeholder: '留空使用全局地址',
+          type: 'text', style: style.input, value: cli ? editor.original?.boundServer || '' : draft.server, disabled: disabled || cli,
+          placeholder: cli ? text('由本机 CLI 当前登录提供', 'Provided by the current CLI login') : '留空使用全局地址',
           onChange: (e) => onChangeDraft({ server: e.target.value })
         }))),
+    !cli ? h('p', { style: style.muted }, draft.authMode === 'reference'
+      ? text('只使用可信地址：解析出的引用凭据会发送给该服务。更换服务后将清除旧身份、目录和额度缓存。', 'Use a trusted server: it will receive the referenced credential. Changing servers clears the old identity, catalog and quota cache.')
+      : draft.authMode === 'oauth'
+        ? text('PKCE 登录绑定到授权时的服务；如需换址，请新建账号并在新地址重新登录。', 'PKCE stays bound to the server used at sign-in. To change servers, create an account and sign in for the new server.')
+        : text('密钥仅用于绑定的服务。换址请确认信任新服务，并重新输入该地址的密钥。', 'The key is bound to its server. To change servers, verify that you trust the new server and enter its key again.')) : null,
+    editor.original?.boundServer && draft.authMode === 'api-key' && !bindingChanged
+      ? h('p', { style: style.muted }, `${text('不改地址时，新密钥仍发送至已绑定服务', 'Without an address change, a replacement key goes to the bound server')}：${editor.original.boundServer}`) : null,
     draft.authMode === 'api-key'
       ? h('label', { style: style.field },
         h('span', { style: style.label }, 'Devin API Key (cog_…) 或 Session Token（不会写入 state.json，仅存入受保护凭据存储）'),
         h('input', {
           type: 'password', style: style.input, value: draft.apiKey, disabled, autoComplete: 'off',
-          placeholder: isNew ? 'cog_... 或 devin-session-token$...' : '留空则保留当前已存密钥',
+          placeholder: isNew || bindingChanged ? 'cog_... 或 devin-session-token$...' : text('留空则保留绑定在原地址的密钥', 'Leave empty to keep the key bound to its original server'),
           onChange: (e) => onChangeDraft({ apiKey: e.target.value })
         }))
       : null,
@@ -1030,7 +1129,7 @@ function AccountPanel({
   onNew, onEdit, onCancelEdit, onChangeDraft, onSave,
   onRequestDelete, onConfirmDelete, onCancelDelete,
   onRequestLogin, onConfirmLogin, onCancelLoginConfirm, onCancelLogin,
-  onImportCli, onSelectAccount
+  onImportCli, onSelectAccount, text = zhText
 }) {
   const accounts = Array.isArray(snapshot?.accounts) ? snapshot.accounts : [];
   const disabled = busy !== null;
@@ -1040,9 +1139,9 @@ function AccountPanel({
   return h('section', { id: 'ddp-account-panel', className: 'ddp-group ddp-account-panel', 'aria-label': '账号管理与登录' },
     h(SectionHeading, {
       title: `已配置账号（${accounts.length}）`,
-      description: '支持浏览器 PKCE 登录、导入本机 devin CLI 或填写 API Key / 凭据引用名。',
+      description: text('只用一张卡跟随本机 Devin CLI 当前登录，再次同步会更新同一张卡。要同时保留多个独立账号，请使用 PKCE、API Key 或凭据引用。', 'One card follows the current local Devin CLI login. Syncing again updates that card. Use PKCE, an API key, or a credential reference for independent accounts.'),
       action: h('div', { className: 'ddp-actions' },
-        h('button', { type: 'button', style: style.btn, disabled: disabled || loginActive, onClick: onImportCli }, '导入 CLI 登录'),
+        h('button', { type: 'button', style: style.btn, disabled: disabled || loginActive, onClick: onImportCli }, text('同步本机 CLI 登录', 'Sync local CLI login')),
         h('button', { type: 'button', style: style.btn, disabled: disabled || loginActive || editor !== null, onClick: onNew }, '手动新增'),
         h('button', { type: 'button', style: style.primary, disabled: disabled || loginActive, onClick: () => onRequestLogin(NEW_LOGIN_ACCOUNT) }, accounts.length ? '浏览器登录新账号' : '浏览器 PKCE 登录'))
     }),
@@ -1050,27 +1149,35 @@ function AccountPanel({
       ? h('div', { className: 'ddp-list' },
         accounts.map((acc) => {
           const isActive = snapshot?.activeAccountId === acc.id;
+          const cli = acc.authMode === 'cli';
+          const archived = cli && acc.cliArchived === true;
           return h('div', { key: acc.id, className: 'ddp-row' },
             h('div', { className: 'ddp-row-copy' },
               h('div', { className: 'ddp-chip-row' },
-                h('strong', { className: 'ddp-row-title' }, accountName(acc)),
-                isActive ? h(StatusChip, { tone: 'success' }, '当前使用') : null,
-                acc.identity?.plan ? h('span', { style: style.chip }, acc.identity.plan) : null,
-                h(StatusChip, { tone: acc.hasCredential ? 'success' : 'warn' }, acc.hasCredential ? '凭据就绪' : '缺少凭据'),
+                h('strong', { className: 'ddp-row-title' }, accountName(acc, text)),
+                isActive ? h(StatusChip, { tone: archived || !acc.hasCredential ? 'warn' : 'muted' }, text('已选用', 'Selected')) : null,
+                !archived && acc.identity?.plan ? h('span', { style: style.chip }, acc.identity.plan) : null,
+                h(StatusChip, { tone: archived || !acc.hasCredential ? 'warn' : 'muted' }, archived ? text('已归档，不能使用', 'Archived, not usable') : acc.hasCredential ? text('已读取凭据', 'Credential present') : '缺少凭据'),
                 acc.identityVerified === false ? h(StatusChip, { tone: 'warn' }, '未验证') : null),
               h('span', { className: 'ddp-row-sub' }, `${AUTH_MODE_LABELS[acc.authMode] ?? acc.authMode} · ID: ${acc.id}`),
-              acc.credentialError ? h('p', { role: 'alert', style: style.error }, acc.credentialError) : null),
+              cli && (archived ? acc.label : acc.identity?.email || acc.identity?.name) ? h('span', { className: 'ddp-row-sub' }, archived ? `${text('旧备注', 'Old label')}：${acc.label}` : acc.identity?.email || acc.identity?.name) : null,
+              !archived && acc.boundServer ? h('span', { className: 'ddp-row-sub' }, `${text('凭据使用地址', 'Credential server')}：${acc.boundServer}`) : null,
+              archived ? h('p', { style: style.muted }, text('旧卡不跟随 CLI。可编辑为独立凭据或重新 PKCE 登录；不需要时可删除。', 'This archived card no longer follows the CLI. Edit it to use a separate credential, sign in with PKCE, or delete it.')) : null,
+              acc.credentialError ? h('p', { role: 'alert', style: style.error }, describeError(acc.credentialError)) : null,
+              acc.bindingNotice ? h('p', { style: style.muted }, describeError(acc.bindingNotice)) : null),
             h('div', { className: 'ddp-row-control' },
-              !isActive ? h('button', { type: 'button', style: style.primary, disabled: disabled || loginActive, onClick: () => onSelectAccount(acc.id) }, '使用此账号') : null,
+              !isActive ? h('button', { type: 'button', style: style.primary, disabled: disabled || loginActive || archived, onClick: () => onSelectAccount(acc.id) }, '使用此账号') : null,
               h('button', { type: 'button', style: style.btn, disabled: disabled || loginActive, onClick: () => onRequestLogin(acc.id) }, 'PKCE 登录'),
               h('button', { type: 'button', style: style.btn, disabled: disabled || loginActive, onClick: () => onEdit(acc) }, '编辑'),
               confirmDelete === acc.id
                 ? h('button', { type: 'button', style: style.danger, disabled: disabled || loginActive, onClick: () => onConfirmDelete(acc.id) }, '确认删除')
                 : h('button', { type: 'button', style: style.btn, disabled: disabled || loginActive, onClick: () => onRequestDelete(acc.id) }, '删除'),
               confirmDelete === acc.id ? h('button', { type: 'button', style: style.btn, disabled, onClick: onCancelDelete }, '取消') : null),
-            loginConfirm === acc.id
+            loginConfirm?.target === acc.id
               ? h('div', { className: 'ddp-confirm', style: { flexBasis: '100%', marginTop: 4 } },
-                h('strong', { style: { fontSize: 13 } }, `发起浏览器 PKCE 登录：${accountName(acc)}`),
+                h('strong', { style: { fontSize: 13 } }, `发起浏览器 PKCE 登录：${accountName(acc, text)}`),
+                h('p', { style: style.warn }, text('成功后，此卡将改为本次 PKCE 登录的身份；不会新建账号卡。授权网站不是交换凭据的 API 服务，请先核对目标服务。', 'A successful sign-in replaces this card’s identity with the new PKCE login. It does not add another card. Verify the API server; the authorization site and the token-exchange server are different.')),
+                loginConfirm.server ? h('p', { style: style.muted }, `${text('用于本次登录的 API 地址', 'API server for this sign-in')}：${loginConfirm.server}`) : null,
                 h('ul', { style: { margin: 0, paddingLeft: 18 } }, LOGIN_CONFIRM_NOTES.map((n, i) => h('li', { key: i, style: style.muted }, n))),
                 h('div', { className: 'ddp-actions' },
                   h('button', { type: 'button', style: style.primary, disabled, onClick: () => onConfirmLogin(acc.id) }, '确认生成登录链接'),
@@ -1080,19 +1187,21 @@ function AccountPanel({
       : h(StatusBanner, {
         tone: 'warn', icon: '!',
         title: '尚未配置 Devin 账号',
-        subtitle: '点击右上角「浏览器 PKCE 登录」「导入 CLI 登录」或「手动新增」完成接入。'
+        subtitle: text('选择「浏览器 PKCE 登录」「同步本机 CLI 登录」或「手动新增」完成接入。', 'Choose browser PKCE sign-in, sync your local CLI login, or add an account manually.')
       }),
 
-    loginConfirm === NEW_LOGIN_ACCOUNT
+    loginConfirm?.target === NEW_LOGIN_ACCOUNT
       ? h('div', { className: 'ddp-confirm' },
         h('strong', { style: { fontSize: 13 } }, '创建新账号并启动浏览器 PKCE 登录'),
+        h('p', { style: style.muted }, text('将新建独立账号卡。授权网站不是交换凭据的 API 服务；请先确认当前服务设置。', 'A separate account card will be added. Check the current server settings: the authorization website is not the token-exchange API server.')),
+        loginConfirm.server ? h('p', { style: style.muted }, `${text('用于本次登录的 API 地址', 'API server for this sign-in')}：${loginConfirm.server}`) : null,
         h('ul', { style: { margin: 0, paddingLeft: 18 } }, LOGIN_CONFIRM_NOTES.map((n, i) => h('li', { key: i, style: style.muted }, n))),
         h('div', { className: 'ddp-actions' },
           h('button', { type: 'button', style: style.primary, disabled: disabled || loginActive, onClick: () => onConfirmLogin(NEW_LOGIN_ACCOUNT) }, '确认生成登录链接'),
           h('button', { type: 'button', style: style.btn, disabled, onClick: onCancelLoginConfirm }, '取消')))
       : null,
 
-    editor ? h('div', { className: 'ddp-list', style: { padding: '12px 14px' } }, h(AccountForm, { editor, busy, onChangeDraft, onSave, onCancel: onCancelEdit })) : null,
+    editor ? h('div', { className: 'ddp-list', style: { padding: '12px 14px' } }, h(AccountForm, { editor, busy, onChangeDraft, onSave, onCancel: onCancelEdit, text })) : null,
 
     login.state !== 'idle' || loginUrl
       ? (['success', 'cancelled', 'error'].includes(login.state)
@@ -1118,8 +1227,39 @@ function fusionOptionName(opts, id) {
   return hit?.name || id;
 }
 
-function fusionRoleState(options, draft, setDraft) {
+function fusionDescription(fusion, text) {
+  if (fusion?.state === 'unavailable') return text('上次账号目录未列出 Fusion 组合。这不代表永久无权使用。', 'No Fusion combinations were listed in the last account catalog. This is not a permanent access decision.');
+  if (fusion?.state === 'listed' && accountCatalogSource(fusion.source)) {
+    return `${sourceLabel(fusion.source, text)}${fusion.updatedAt ? ` · ${formatTime(fusion.updatedAt)}` : ''} · ${fusion.cached ? text('沿用此前的组合缓存，', 'Using an earlier combination cache. ') : ''}${text('曾列出组合，当前权限以实际分配为准。', 'Combinations were listed; access is checked at assignment.')}`;
+  }
+  if (fusion?.state === 'unconfirmed' || ['legacy-cache', 'local-snapshot'].includes(fusion?.source)) {
+    return `${sourceLabel(fusion.source, text)} · ${text('仅供参考；这些搭配未经账号确认。', 'Reference only; these combinations are unconfirmed for this account.')}`;
+  }
+  return text('Fusion 组合来源未知，账号权限未确认。', 'Fusion combination source and account access are unknown.');
+}
+
+function handoffDescription(available, text) {
+  if (available === false) return text('本地 Sidekick 交接不可用；选择搭配不会开启交接。', 'Local Sidekick handoff is unavailable. Choosing a combination does not enable it.');
+  if (available !== true) return text('本地 Sidekick 交接状态未知。', 'Local Sidekick handoff status is unknown.');
+  return text('本地交接已启用；仍需副模型已注册且具备会话工具权限。', 'Local handoff is enabled; a registered sidekick and session tool permission are still required.');
+}
+
+function comboInCatalog(fusion) {
+  return fusion?.state === 'listed' && accountCatalogSource(fusion?.source);
+}
+
+function fusionRoleState(options, draft, setDraft, text = zhText) {
   const leads = options?.leads ?? [];
+  const sideList = options?.sidekicks ?? [];
+  const unavailable = (m) => Boolean(m?.unavailable);
+  const sideModel = (id) => sideList.find((s) => s.id === id);
+  const sideDisabled = (s) => { const m = sideModel(s?.id); return !m || unavailable(m) || unavailable(s); };
+  const annotate = (m, reason) => ({ ...m,
+    disabled: Boolean(reason),
+    name: `${m?.name || m?.id}${reason === 'disabled' ? text('（未启用）', ' (disabled)')
+      : reason === 'legacy' ? text('（被最新代筛选隐藏）', ' (hidden by current-generation filter)')
+      : reason ? text('（未注册）', ' (not registered)') : ''}`
+  });
   const leadObj = leads.find((l) => l.id === draft.lead);
   const variantOf = (lead, effort) => lead?.variants?.find((v) => v.effort === effort);
   const variant = variantOf(leadObj, draft.leadEffort ?? '');
@@ -1127,21 +1267,20 @@ function fusionRoleState(options, draft, setDraft) {
   const choice = choices.find((s) => s.id === draft.sidekick);
   const setCombination = (lead, effort, sidekick) => {
     const list = variantOf(lead, effort)?.sidekicks ?? [];
-    const next = list.find((s) => s.id === sidekick) ?? list[0];
+    const next = list.find((s) => s.id === sidekick && !sideDisabled(s)) ?? list.find((s) => !sideDisabled(s));
     const kept = next?.id === draft.sidekick ? draft.sidekickEffort : undefined;
     setDraft((p) => ({ ...p, lead: lead?.id ?? '', leadEffort: effort, sidekick: next?.id ?? '',
-      sidekickEffort: next?.efforts.includes(kept) ? kept : fusionPickEffort(next?.efforts ?? []) }));
+      sidekickEffort: next?.efforts?.includes(kept) ? kept : fusionPickEffort(next?.efforts ?? []) }));
   };
   const effortOptions = (xs) => xs.length === 1 && xs[0] === '' ? [] : xs.map((e) => ({ id: e, name: e || '默认' }));
   return {
-    leads,
-    sidekicks: choices.map(({ id }) => {
-      const model = options?.sidekicks?.find((s) => s.id === id);
-      const suffix = model?.unavailable === 'legacy' ? '（需关闭最新代筛选）'
-        : model?.unavailable === 'disabled' ? '（未启用）' : '';
-      return { id, name: `${model?.name || id}${suffix}` };
+    leads: leads.map((m) => annotate(m, m.unavailable)),
+    sidekicks: choices.map((s) => {
+      const m = sideModel(s.id);
+      return annotate({ id: s.id, name: m?.name }, s.unavailable || m?.unavailable || (!m && 'missing'));
     }),
-    sidekickSupportsFast: choice?.fastEfforts.includes(draft.sidekickEffort ?? ''),
+    selected: Boolean(leadObj && !unavailable(leadObj) && choice && !sideDisabled(choice) && choice.efforts?.includes(draft.sidekickEffort ?? '')),
+    sidekickSupportsFast: !unavailable(leadObj) && !sideDisabled(choice) && choice?.fastEfforts?.includes(draft.sidekickEffort ?? ''),
     leadEfforts: effortOptions(leadObj?.variants?.map((v) => v.effort) ?? []),
     sidekickEfforts: effortOptions(choice?.efforts ?? []),
     setLead: (v) => {
@@ -1154,33 +1293,36 @@ function fusionRoleState(options, draft, setDraft) {
   };
 }
 
-function FusionCard({ fusion, disabled, onSave }) {
+function FusionCard({ fusion, disabled, onSave, text = zhText }) {
   const options = fusion?.options ?? { leads: [], sidekicks: [] };
   const saved = fusion?.config ?? {};
   const savedKey = JSON.stringify(saved);
   const [draft, setDraft] = react.useState(() => JSON.parse(savedKey));
   react.useEffect(() => { setDraft(JSON.parse(savedKey)); }, [savedKey]);
-  const role = fusionRoleState(options, draft, setDraft);
+  const role = fusionRoleState(options, draft, setDraft, text);
   const dirty = JSON.stringify(draft) !== savedKey;
-  const field = (label, value, opts, onChange, placeholder) => h('label', { style: style.field },
+  const field = (label, value, opts, onChange, placeholder, empty) => h('label', { style: style.field },
     h('span', { style: style.label }, label),
     h('select', { style: style.input, value: value ?? '', disabled: disabled || !opts.length, onChange: (e) => onChange(e.target.value) },
-      !opts.some((o) => o.id === '') && h('option', { value: '', disabled: true }, opts.length ? placeholder : '无须档位'),
-      opts.map((o) => h('option', { key: o.id, value: o.id }, o.name))));
+      !opts.some((o) => o.id === '') && h('option', { value: '', disabled: true }, opts.length ? placeholder : empty || '无须档位'),
+      opts.map((o) => h('option', { key: o.id, value: o.id, disabled: o.disabled }, o.name))));
   return h('section', { className: 'ddp-group', 'aria-label': 'Fusion 搭配' },
     h(SectionHeading, {
       title: 'Fusion 协同搭配（Lead + Sidekick）',
-      description: 'Lead 负责规划与审查；需要委派时，聊天中显示 Sidekick 交接卡片。',
-      action: h('button', { type: 'button', style: dirty ? style.primary : style.btn, disabled: disabled || !dirty, onClick: () => onSave(draft) }, '保存搭配')
+      description: fusionDescription(fusion, text),
+      action: role.leads.length ? h('button', { type: 'button', style: dirty ? style.primary : style.btn, disabled: disabled || !dirty || !role.selected, onClick: () => onSave(draft) }, '保存搭配') : null
     }),
-    !role.leads.length && !role.sidekicks.length
-      ? h('p', { style: style.muted }, '当前目录暂无可用 Fusion 模型，请先拉取模型目录。')
+    h('p', { style: fusion?.handoffAvailable === false ? style.warn : style.muted }, handoffDescription(fusion?.handoffAvailable, text)),
+    !role.leads.length
+      ? h('p', { style: style.muted }, fusion?.state === 'listed'
+        ? text('当前筛选下没有可选搭配。请检查模型开关或最新代筛选。', 'No combinations can be selected with these settings. Check enabled models and the generation filter.')
+        : text('无可选搭配。可拉取账号目录后再查看。', 'No selectable combinations. Sync the account catalog to check again.'))
       : h('div', { className: 'ddp-list' },
         h('div', { className: 'ddp-fusion-role' },
           h('div', { className: 'ddp-fusion-role-head' },
             h('span', { className: 'ddp-row-title' }, 'Lead 主模型'),
             h('div', { className: 'ddp-chip-row' },
-              role.sidekickSupportsFast ? h('span', { className: 'ddp-model-tag', 'data-tone': 'warn' }, '支持 ⚡ 快速模式') : null,
+              role.sidekickSupportsFast ? h(ModelTag, { tone: 'warn' }, comboInCatalog(fusion) ? text('目录列出 ⚡ 快速档', 'Fast variant listed') : text('⚡ 快速候选未确认', 'Fast candidate unconfirmed')) : null,
               h('span', { style: style.muted }, '规划与审查'))),
           h('div', { className: 'ddp-fields' },
             field('Lead 模型', draft.lead, role.leads, role.setLead, '选择 lead'),
@@ -1188,21 +1330,21 @@ function FusionCard({ fusion, disabled, onSave }) {
         h('div', { className: 'ddp-fusion-role' },
           h('div', { className: 'ddp-fusion-role-head' },
             h('span', { className: 'ddp-row-title' }, 'Sidekick 副模型'),
-            h('span', { style: style.muted }, role.sidekickEfforts.length ? '机械实现' : '机械实现 · 固定单档')),
+            h('span', { style: style.muted }, role.selected ? text('按所选组合委派', 'Delegation target') : text('当前副模型或档位不可选', 'Current sidekick or effort is not selectable'))),
           h('div', { className: 'ddp-fields' },
-            field('Sidekick 模型', draft.sidekick, role.sidekicks, role.setSidekick, '选择 sidekick'),
+            field('Sidekick 模型', draft.sidekick, role.sidekicks, role.setSidekick, '选择 sidekick', text('无可选副模型', 'No selectable sidekick')),
             field('Sidekick 档位', draft.sidekickEffort, role.sidekickEfforts, role.setSidekickEffort, '选择档位'))),
         dirty ? h('div', { className: 'ddp-row', style: { minHeight: 0, paddingTop: 8, paddingBottom: 8 } },
           h('span', { style: style.muted }, '有未保存的改动，点击右上角「保存搭配」生效。')) : null));
 }
 
 function DevinProviderSection({ client }) {
+  const text = client.text ?? zhText;
   const [snapshot, setSnapshot] = react.useState(null);
   const [loading, setLoading] = react.useState(true);
   const [loadError, setLoadError] = react.useState(null);
   const [busy, setBusy] = react.useState(null);
   const [notice, setNotice] = react.useState(null);
-  const [quota, setQuota] = react.useState(null);
   const [quotaBusy, setQuotaBusy] = react.useState(false);
   const [editor, setEditor] = react.useState(null);
   const [confirmDelete, setConfirmDelete] = react.useState(null);
@@ -1216,33 +1358,40 @@ function DevinProviderSection({ client }) {
   const [modelFieldErrors, setModelFieldErrors] = react.useState(null);
 
   const aliveRef = react.useRef(true);
-  const quotaEpochRef = react.useRef(0);
+  const readEpochRef = react.useRef(0);
+  const pollStarted = react.useRef(null);
   const handledLoginRef = react.useRef('');
   react.useEffect(() => () => { aliveRef.current = false; }, []);
 
   const applySnapshot = react.useCallback((value) => {
+    ++readEpochRef.current;
     setSnapshot(value);
     if (value?.login) setLogin(normalizeLogin(value.login));
     setLoadError(null);
   }, []);
 
-  const refresh = react.useCallback(async () => {
-    setLoading(true);
+  const refresh = react.useCallback(async (quiet = false) => {
+    const epoch = ++readEpochRef.current;
+    if (!quiet) setLoading(true);
     try {
       const value = await client.invoke({ op: 'read' });
-      if (aliveRef.current) applySnapshot(value);
+      if (aliveRef.current && epoch === readEpochRef.current) applySnapshot(value);
       return value;
     } catch (error) {
-      if (aliveRef.current) setLoadError(describeError(error));
+      if (aliveRef.current && epoch === readEpochRef.current) {
+        setLoadError(describeError(error));
+        setSnapshot(null);
+      }
       return null;
     } finally {
-      if (aliveRef.current) setLoading(false);
+      if (aliveRef.current && !quiet) setLoading(false);
     }
   }, [client, applySnapshot]);
 
   react.useEffect(() => { void refresh(); }, [refresh]);
 
   const run = (key, task) => {
+    ++readEpochRef.current;
     setBusy(key);
     setNotice(null);
     return Promise.resolve()
@@ -1270,85 +1419,48 @@ function DevinProviderSection({ client }) {
     setModelFieldErrors(null);
   }, [activeAccountId]);
 
-  const persistedQuota = activeAccountId ? (snapshot?.quotas?.[activeAccountId] ?? null) : null;
+  const currentQuota = activeAccountId ? (snapshot?.quotas?.[activeAccountId] ?? null) : null;
+  // 已有 read 包含账号、目录、额度及最近费用的同一快照。轮询仅廉价询问后台
+  // 是否还在刷新；不把单独的额度响应拼到可能属于前一绑定的身份/费用上。
   react.useEffect(() => {
-    if (!activeAccountId) {
-      setQuota(null);
-      setQuotaBusy(false);
-      return;
-    }
-    if (persistedQuota) {
-      setQuota(persistedQuota);
-      setQuotaBusy(Boolean(persistedQuota.refreshing));
-    }
-  }, [activeAccountId, persistedQuota]);
-
-  const quotaPollTimerRef = react.useRef(null);
-  const pollQuotaRead = react.useCallback((accountId, epoch, startedAt) => {
-    const tickRead = async () => {
+    if (!activeAccountId || !currentQuota?.refreshing) { pollStarted.current = null; return undefined; }
+    if (busy !== null || quotaBusy) return undefined;
+    let live = true;
+    let timer;
+    if (pollStarted.current?.accountId !== activeAccountId) pollStarted.current = { accountId: activeAccountId, at: Date.now() };
+    const deadline = pollStarted.current.at + 30_000;
+    const tick = async () => {
       try {
-        const val = await client.invoke({ op: 'readQuota', accountId });
-        if (!aliveRef.current || quotaEpochRef.current !== epoch) return;
-        setQuota(val);
-        const refreshing = Boolean(val?.refreshing);
-        setQuotaBusy(refreshing);
-        if (refreshing && Date.now() - startedAt < 30_000) {
-          quotaPollTimerRef.current = setTimeout(() => { quotaPollTimerRef.current = null; void tickRead(); }, 800);
-        }
-      } catch {}
+        const val = await client.invoke({ op: 'readQuota', accountId: activeAccountId });
+        if (!live) return;
+        if (val?.refreshing && Date.now() < deadline) { timer = setTimeout(tick, 800); return; }
+      } catch { if (!live) return; }
+      await refresh(true);
     };
-    quotaPollTimerRef.current = setTimeout(() => { quotaPollTimerRef.current = null; void tickRead(); }, 600);
-  }, [client]);
+    if (Date.now() < deadline) timer = setTimeout(tick, 600);
+    return () => { live = false; clearTimeout(timer); };
+  }, [activeAccountId, currentQuota?.refreshing, client, refresh, busy, quotaBusy]);
 
-  // 纯读取：绝不在打开设置或切换账号时强拉远端网络，仅同步持久化缓存或续接正在进行的后台刷新。
-  const readQuotaOnce = react.useCallback(async () => {
-    if (!activeAccountId) return;
-    const epoch = ++quotaEpochRef.current;
-    const accountId = activeAccountId;
-    try {
-      const val = await client.invoke({ op: 'readQuota', accountId });
-      if (!aliveRef.current || quotaEpochRef.current !== epoch) return;
-      setQuota(val);
-      const refreshing = Boolean(val?.refreshing);
-      setQuotaBusy(refreshing);
-      if (refreshing && !quotaPollTimerRef.current) {
-        pollQuotaRead(accountId, epoch, Date.now());
-      }
-    } catch {}
-  }, [activeAccountId, client, pollQuotaRead]);
-
-  // 显式拉取：仅在用户点击「刷新额度」时异步触发后台 pullQuota，并转入轻量 readQuota 轮询。
-  const pullQuota = (force = true) => {
-    if (!activeAccountId) return;
-    const forceRefresh = typeof force === 'boolean' ? force : true;
-    const epoch = ++quotaEpochRef.current;
-    const accountId = activeAccountId;
-    if (quotaPollTimerRef.current) { clearTimeout(quotaPollTimerRef.current); quotaPollTimerRef.current = null; }
+  // 只有手动操作会触发上游刷新；此后的完整 read 仅读取本机缓存。
+  const pullQuota = async () => {
+    if (!activeAccountId || quotaBusy) return;
+    const epoch = ++readEpochRef.current;
     setQuotaBusy(true);
-    const startedAt = Date.now();
-    void (async () => {
-      try {
-        const val = await client.invoke({ op: 'pullQuota', accountId, force: Boolean(forceRefresh) });
-        if (!aliveRef.current || quotaEpochRef.current !== epoch) return;
-        setQuota(val);
-        const refreshing = Boolean(val?.refreshing);
-        setQuotaBusy(refreshing);
-        if (refreshing) pollQuotaRead(accountId, epoch, startedAt);
-      } catch (err) {
-        if (aliveRef.current && quotaEpochRef.current === epoch) {
-          setQuota({ accountId, state: 'error', windows: [], error: describeError(err) });
-          setQuotaBusy(false);
-        }
-      }
-    })();
+    try {
+      await client.invoke({ op: 'pullQuota', accountId: activeAccountId, force: true });
+    } catch (err) {
+      if (aliveRef.current && epoch === readEpochRef.current) setNotice({ ok: false, text: describeError(err) });
+    } finally {
+      if (aliveRef.current && epoch === readEpochRef.current) await refresh(true);
+      if (aliveRef.current) setQuotaBusy(false);
+    }
   };
 
   react.useEffect(() => {
-    if (!activeAccountId) return undefined;
-    const id = setInterval(() => { void readQuotaOnce(); }, 60_000);
+    if (!activeAccountId || busy !== null || quotaBusy) return undefined;
+    const id = setInterval(() => { void refresh(true); }, 60_000);
     return () => clearInterval(id);
-  }, [activeAccountId, readQuotaOnce]);
-  react.useEffect(() => () => { if (quotaPollTimerRef.current) clearTimeout(quotaPollTimerRef.current); }, []);
+  }, [activeAccountId, busy, quotaBusy, refresh]);
 
   const toggleProvider = (enabled) => run('provider', async () => {
     try {
@@ -1379,7 +1491,10 @@ function DevinProviderSection({ client }) {
     try {
       const value = await client.invoke({ op: 'models', revision: snapshot.revision, accountId: activeAccountId });
       applySnapshot(value);
-      setNotice({ ok: true, text: '已同步账号模型目录。' });
+      const catalog = value?.catalogs?.find((c) => c.accountId === activeAccountId);
+      setNotice({ ok: true, text: accountCatalogSource(catalog?.source)
+        ? text('已读取目录；列出的模型仍以调用时的权限为准。', 'Catalog read. Access to listed models is checked when called.')
+        : `${text('当前显示', 'Now showing')}：${sourceLabel(catalog?.source, text)}` });
     } catch (e) { await reportError(e, '拉取模型失败'); }
   });
 
@@ -1404,7 +1519,9 @@ function DevinProviderSection({ client }) {
   });
 
   const saveModelSettings = (model) => {
-    const parsed = parseModelSettingsDraft(modelEditor?.draft);
+    const draft = modelEditor?.draft;
+    const parsed = parseModelSettingsDraft(isAdaptive(model) ? { ...draft, effortsMode: 'inherit', defaultReasoning: 'inherit',
+      imageInput: imageConfirmed(model) ? draft.imageInput : 'inherit' } : draft);
     if (parsed.error) {
       setModelDraftError(parsed.error);
       setModelFieldErrors(parsed.fieldErrors);
@@ -1435,8 +1552,11 @@ function DevinProviderSection({ client }) {
     try {
       const value = await client.invoke({ op: 'importCli', revision: snapshot.revision });
       applySnapshot(value);
-      setNotice({ ok: true, text: '已导入本机 devin CLI 登录账号。' });
-    } catch (e) { await reportError(e, '导入 devin CLI 失败'); }
+      setNotice({ ok: true, text: text('已同步本机 CLI 当前登录；之后仍跟随同一张 CLI 卡。', 'Current CLI login synced. This card will continue to follow the local login.') });
+    } catch (e) {
+      if (!isRevisionConflict(e)) await refresh(true);
+      await reportError(e, '同步 Devin CLI 失败');
+    }
   });
 
   const saveAccount = () => run('save', async () => {
@@ -1444,6 +1564,10 @@ function DevinProviderSection({ client }) {
     const d = editor.draft;
     if (!ID_PATTERN.test(String(d.id).trim())) {
       setNotice({ ok: false, text: '账号 ID 须以小写字母开头，仅含小写字母、数字与连字符。' });
+      return;
+    }
+    if (editor.mode === 'new' && snapshot.accounts?.some((a) => a.id === d.id.trim())) {
+      setNotice({ ok: false, text: text('此账号 ID 已存在。要修改旧卡，请取消新增并选择「编辑」。', 'This account ID already exists. Cancel adding and choose Edit on the existing card.') });
       return;
     }
     if (!String(d.label).trim()) {
@@ -1454,16 +1578,21 @@ function DevinProviderSection({ client }) {
       setNotice({ ok: false, text: '凭据引用名格式不合法（例：DEVIN_API_KEY）。' });
       return;
     }
+    if (d.authMode === 'api-key' && !d.apiKey.trim() && (editor.mode === 'new' || editor.original?.authMode !== 'api-key' || d.server.trim() !== String(editor.original?.server ?? '').trim())) {
+      setNotice({ ok: false, text: text('请输入供此服务地址使用的 Key 或 Token；原地址的凭据不会迁移。', 'Enter the key or token for this server; the credential bound to the previous server will not be transferred.') });
+      return;
+    }
     try {
       const value = await client.invoke({
         op: 'saveAccount',
         revision: snapshot.revision,
+        ...(editor.mode === 'new' ? { createOnly: true } : {}),
         account: {
           id: d.id.trim(),
           label: d.label.trim(),
           authMode: d.authMode,
           ...(d.authMode === 'reference' ? { apiKeyRef: d.apiKeyRef.trim() } : {}),
-          ...(d.server.trim() ? { server: d.server.trim() } : {})
+          ...(d.authMode !== 'cli' && d.server.trim() ? { server: d.server.trim() } : {})
         },
         ...(d.authMode === 'api-key' && d.apiKey.trim() ? { apiKey: d.apiKey.trim() } : {})
       });
@@ -1488,9 +1617,12 @@ function DevinProviderSection({ client }) {
       setNotice({ ok: false, text: '请先保存或取消账号编辑表单。' });
       return;
     }
+    if (loginConfirm?.target !== target) return;
+    const expectedServer = loginConfirm.server;
+    const expectedRevision = loginConfirm.revision;
     setLoginConfirm(null);
     let accountId = target;
-    let rev = snapshot.revision;
+    let rev = expectedRevision;
     try {
       if (target === NEW_LOGIN_ACCOUNT) {
         const list = snapshot.accounts ?? [];
@@ -1500,12 +1632,13 @@ function DevinProviderSection({ client }) {
         const saved = await client.invoke({
           op: 'saveAccount',
           revision: rev,
+          createOnly: true,
           account: { id: accountId, label: `Devin 账号 ${idx}`, authMode: 'oauth' }
         });
         applySnapshot(saved);
         rev = saved.revision;
       }
-      const val = await client.invoke({ op: 'startLogin', revision: rev, accountId });
+      const val = await client.invoke({ op: 'startLogin', revision: rev, accountId, ...(expectedServer ? { expectedServer } : {}) });
       if (aliveRef.current) setLogin(normalizeLogin(val));
     } catch (e) { await reportError(e, '启动浏览器登录失败'); }
   });
@@ -1579,8 +1712,12 @@ function DevinProviderSection({ client }) {
     ? models.filter((m) => m.legacy === true && matchesFilter(m)).length
     : 0;
   const MODEL_PREVIEW_LIMIT = 16;
-  const routeTone = !providerEnabled ? 'neutral' : activeAccount?.hasCredential ? 'ok' : 'warn';
-  const routeLabel = !providerEnabled ? '路由已停用' : !activeAccount ? '未选择账号' : activeAccount.hasCredential ? `${accountName(activeAccount)} · 已就绪` : `${accountName(activeAccount)} · 缺少凭据`;
+  const routeTone = !providerEnabled || !activeAccount ? 'neutral' : !activeAccount.hasCredential || activeAccount.cliArchived || snapshot?.routingError ? 'warn' : 'neutral';
+  const routeLabel = !providerEnabled ? '路由已停用' : !activeAccount ? '未选择账号'
+    : `${accountName(activeAccount, text)} · ${activeAccount.cliArchived ? text('旧卡已归档', 'Archived card') : activeAccount.hasCredential ? text('已读取凭据', 'Credential present') : '缺少凭据'}`;
+  const fusion = snapshot?.fusion;
+  const savedCombo = fusionRoleState(fusion?.options, fusion?.config ?? {}, null, text);
+  const pair = savedCombo.selected ? `${fusionOptionName(fusion.options.leads, fusion.config.lead)} + ${fusionOptionName(fusion.options.sidekicks, fusion.config.sidekick)}` : '';
   const TABS = [
     { id: 'overview', label: '概览与额度' },
     { id: 'models', label: `模型与 Fusion (${visibleModels.length})` },
@@ -1595,7 +1732,7 @@ function DevinProviderSection({ client }) {
         h('div', { className: 'ddp-subtitle' },
           h('span', { className: 'ddp-dot', 'data-tone': routeTone }),
           h('span', null, routeLabel),
-          snapshot ? h('span', null, `· 已启用 ${enabledVisibleCount}/${visibleModels.length} 模型`) : null)),
+           snapshot ? h('span', null, `· ${text('本地启用', 'Locally enabled')} ${enabledVisibleCount}/${visibleModels.length}`) : null)),
       h('div', { className: 'ddp-actions' },
         snapshot && h('label', { className: 'ddp-toggle' },
           h('input', {
@@ -1612,7 +1749,7 @@ function DevinProviderSection({ client }) {
     notice ? h(Notice, { tone: notice.ok ? 'success' : 'error', role: 'status' }, notice.text) : null,
 
     !snapshot
-      ? h('p', { style: style.muted }, '正在读取 Devin Provider 状态…')
+      ? h('p', { style: style.muted }, loadError ? text('无法确认当前账号状态，请点击刷新重试。', 'The current account could not be confirmed. Refresh to retry.') : '正在读取 Devin Provider 状态…')
       : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
         h('div', { className: 'ddp-tabs', role: 'tablist', 'aria-label': 'Devin Provider 分区' },
           TABS.map((t) => h('button', {
@@ -1641,32 +1778,36 @@ function DevinProviderSection({ client }) {
                   h('span', { className: 'ddp-row-title' }, '当前路由账号'),
                   h('span', { className: 'ddp-row-sub' }, activeAccount ? `${AUTH_MODE_LABELS[activeAccount.authMode] ?? activeAccount.authMode}${activeAccount.identity?.plan ? ` · ${activeAccount.identity.plan}` : ''}` : '选择一个已登录账号用于对话路由')),
                 h('select', {
-                  style: { ...style.input, width: 'min(100%, 260px)' }, value: activeAccountId ?? '', disabled,
+                     style: { ...style.input, width: 'min(100%, 260px)' }, value: activeAccountId ?? '', disabled,
                   'aria-label': '当前使用账号',
                   onChange: (e) => selectAccount(e.target.value || null)
                 },
                   h('option', { value: '' }, '未选择'),
-                  (snapshot.accounts ?? []).map((a) => h('option', { key: a.id, value: a.id }, `${accountName(a)} (${a.id})`)))),
+                  (snapshot.accounts ?? []).map((a) => h('option', { key: a.id, value: a.id, disabled: a.cliArchived === true }, `${accountName(a, text)} (${a.id})`)))),
               h('div', { className: 'ddp-row' },
                 h('div', { className: 'ddp-row-copy' },
-                  h('span', { className: 'ddp-row-title' }, 'Fusion 当前搭配'),
-                  h('span', { className: 'ddp-row-sub' }, snapshot.fusion?.config?.lead
-                    ? `${fusionOptionName(snapshot.fusion?.options?.leads, snapshot.fusion.config.lead)} + ${fusionOptionName(snapshot.fusion?.options?.sidekicks, snapshot.fusion.config.sidekick)}`
-                    : '默认（Claude Opus 5.5 + SWE-2）')),
-                h('button', { type: 'button', style: style.btn, onClick: () => setTab('models') }, '调整搭配')))),
+                  h('span', { className: 'ddp-row-title' }, text('Fusion 搭配', 'Fusion combination')),
+                  h('span', { className: 'ddp-row-sub' }, pair ? `${pair} · ${comboInCatalog(fusion) ? text('目录曾列出', 'Previously listed') : text('参考候选，未确认', 'Unconfirmed candidate')}`
+                    : savedCombo.leads.length ? text('当前搭配不可选，请检查副模型或档位。', 'Current combination unavailable; check the sidekick and effort.') : text('暂无可选搭配', 'No selectable combination')),
+                  h('span', { className: 'ddp-row-sub' }, handoffDescription(fusion?.handoffAvailable, text))),
+                h('button', { type: 'button', style: style.btn, onClick: () => setTab('models') }, text('查看搭配', 'View combinations'))))),
           h('section', { className: 'ddp-group', 'aria-label': '订阅额度' },
             h(SectionHeading, {
               title: '订阅额度与重置倒计时',
-              description: quota?.updatedAt ? `最近更新：${formatTime(quota.updatedAt)}` : undefined,
-              action: h('button', { type: 'button', style: style.btn, disabled: disabled || quotaBusy || !activeAccount, onClick: () => pullQuota(true) }, quotaBusy ? '正在查询…' : '刷新额度')
+              description: currentQuota?.updatedAt ? `最近更新：${formatTime(currentQuota.updatedAt)}` : undefined,
+              action: h('button', { type: 'button', style: style.btn, disabled: disabled || quotaBusy || currentQuota?.refreshing || !activeAccount?.hasCredential || activeAccount.cliArchived, onClick: () => void pullQuota() }, quotaBusy || currentQuota?.refreshing ? '正在查询…' : '刷新额度')
             }),
             activeAccount
-              ? h(QuotaWindows, { quota })
-              : h(StatusBanner, { tone: 'muted', icon: 'i', title: '等待选择账号', subtitle: '选择或添加账号后可查询每日/每周配额及 ACU 用量。' }))),
+              ? activeAccount.hasCredential ? h(QuotaWindows, { quota: currentQuota, text })
+                : h(StatusBanner, { tone: 'warn', icon: '!', title: text('当前卡无可用凭据', 'No usable credential on this card'), subtitle: text('请前往「管理账号」同步登录或重新绑定，再查询额度。', 'Go to Manage accounts to sync your login or bind a credential before checking quota.') })
+              : h(StatusBanner, { tone: 'muted', icon: 'i', title: '等待选择账号', subtitle: '选择或添加账号后可查询每日/每周配额及 ACU 用量。' })),
+          activeAccount?.hasCredential && snapshot.lastAccountUsage ? h('section', { className: 'ddp-group' },
+            h(SectionHeading, { title: text('本地费用估算', 'Local cost estimate') }),
+            h(RecentUsage, { usage: snapshot.lastAccountUsage, text })) : null),
 
         // 2. 模型与 Fusion
         h('div', { className: 'ddp-tabpanel', style: { display: tab === 'models' ? 'flex' : 'none' }, hidden: tab !== 'models' },
-          h(FusionCard, { fusion: snapshot.fusion, disabled, onSave: saveFusion }),
+          h(FusionCard, { fusion, disabled: disabled || !activeAccount || activeAccount.cliArchived, onSave: saveFusion, text }),
           h('div', { className: 'ddp-list' },
             h('div', { className: 'ddp-row' },
               h('div', { className: 'ddp-row-copy' },
@@ -1679,12 +1820,15 @@ function DevinProviderSection({ client }) {
                 : h('span', { style: style.chip }, '按会话生效'))),
           h('section', { className: 'ddp-group', 'aria-label': '模型目录与参数覆盖' },
             h(SectionHeading, {
-              title: `模型目录（已启用 ${enabledVisibleCount}/${visibleModels.length}${hideLegacyModels && legacyCount ? ` · 已隐藏 ${legacyCount} 个` : ''}）`,
-              description: activeCatalog
-                ? `来源：${CATALOG_SOURCE_LABELS[activeCatalog.source] ?? activeCatalog.source}${activeCatalog.updatedAt ? ` · 同步于 ${formatTime(activeCatalog.updatedAt)}` : ''} · 已启用模型优先排前 · 价格单位 $/1M（输入 / 缓存读取 / 输出）`
-                : '按模型家族折叠，已隐藏快速模式变体且已启用模型排前；支持独立启停及覆盖上下文、输出上限与思考档位（价格单位 $/1M：输入 / 缓存读取 / 输出）。',
+              title: `模型目录（${text('本地启用', 'Locally enabled')} ${enabledVisibleCount}/${visibleModels.length}${hideLegacyModels && legacyCount ? ` · 已隐藏 ${legacyCount} 个` : ''}）`,
+              description: catalogDescription(activeCatalog, text),
               action: h('button', { type: 'button', style: style.primary, disabled: disabled || !activeAccount?.hasCredential, onClick: () => pullModels() }, '拉取最新模型')
             }),
+            activeAccount?.bindingNotice ? h(Notice, { role: 'status' }, describeError(activeAccount.bindingNotice)) : null,
+            activeAccount && !models.some(isAdaptive) ? h('p', { style: style.muted }, activeCatalog?.adaptiveState === 'unsupported'
+              ? text('账号目录列出了 Adaptive，但这个路由的协议尚未验证，暂不可选。', 'This account lists an Adaptive router whose protocol is not verified. It cannot be selected yet.')
+              : activeCatalog?.adaptiveState === 'unavailable' ? text('上次账号目录未列出 Adaptive 路由。', 'Adaptive was not listed in the last account catalog.')
+                : text('当前账号的 Adaptive 路由尚未确认。', 'Adaptive has not been confirmed for this account.')) : null,
             activeCatalog?.error ? h(Notice, { tone: 'error' }, activeCatalog.error) : null,
             models.length
               ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
@@ -1697,7 +1841,7 @@ function DevinProviderSection({ client }) {
                   h('label', {
                     className: 'ddp-model-filter-toggle',
                     'data-active': hideLegacyModels ? 'true' : 'false',
-                    title: '仅保留各厂商已核实的最新代及同代分支；缺少最新代时不显示旧款'
+                    title: text('仅保留已核实的最新代及同代分支；账号目录列出的 Adaptive 是动态路由，不按模型代际过滤。', 'Show verified current-generation models and related variants. Adaptive is an account-listed router and has no model generation.')
                   },
                     h('input', {
                       className: 'ddp-switch-input',
@@ -1714,7 +1858,7 @@ function DevinProviderSection({ client }) {
                 filteredModels.length
                   ? h('div', { className: 'ddp-list' },
                     (modelsOpen || filterQ ? filteredModels : filteredModels.slice(0, MODEL_PREVIEW_LIMIT)).map((model) => h(ModelRow, {
-                      key: model.id, model, disabled, editor: modelEditor, draftError: modelDraftError, fieldErrors: modelFieldErrors,
+                      key: model.id, model, catalogSource: activeCatalog?.source, text, disabled, editor: modelEditor, draftError: modelDraftError, fieldErrors: modelFieldErrors,
                       onToggle: toggleModel,
                       onOpenEditor: (m) => { setModelEditor({ modelId: m.id, draft: modelDraftFrom(m) }); setModelDraftError(null); setModelFieldErrors(null); },
                       onCloseEditor: () => { setModelEditor(null); setModelDraftError(null); setModelFieldErrors(null); },
@@ -1734,21 +1878,26 @@ function DevinProviderSection({ client }) {
                 !filterQ && filteredModels.length > MODEL_PREVIEW_LIMIT
                   ? h('button', { type: 'button', style: { ...style.btn, alignSelf: 'flex-start' }, onClick: () => setModelsOpen((p) => !p) }, modelsOpen ? `仅显示前 ${MODEL_PREVIEW_LIMIT} 个` : `展开全部 ${filteredModels.length} 个模型`)
                   : null)
-              : h('p', { style: style.muted }, activeAccount ? '暂无模型数据，点击「拉取最新模型」获取。' : '请先在「账号与登录」中选择或添加账号。'))),
+              : h('p', { style: style.muted }, activeAccount?.hasCredential ? '暂无模型数据，点击「拉取最新模型」获取。'
+                : text('请先前往「账号与登录」配置并选择有凭据的账号。', 'Configure and select an account with a credential under Accounts and sign-in first.')))),
 
         // 3. 账号与登录
         h('div', { className: 'ddp-tabpanel', style: { display: tab === 'accounts' ? 'flex' : 'none' }, hidden: tab !== 'accounts' },
           h(AccountPanel, {
-            snapshot, editor, confirmDelete, loginConfirm, login, busy,
+            snapshot, editor, confirmDelete, loginConfirm, login, busy, text,
             onNew: () => { setEditor({ mode: 'new', id: null, draft: emptyAccountDraft() }); setNotice(null); },
-            onEdit: (acc) => { setEditor({ mode: 'edit', id: acc.id, draft: draftFromAccount(acc) }); setNotice(null); },
+            onEdit: (acc) => { setEditor({ mode: 'edit', id: acc.id, original: acc, draft: draftFromAccount(acc) }); setNotice(null); },
             onCancelEdit: () => setEditor(null),
             onChangeDraft: (patch) => setEditor((prev) => prev ? { ...prev, draft: { ...prev.draft, ...patch } } : prev),
             onSave: saveAccount,
             onRequestDelete: (id) => { setLoginConfirm(null); setConfirmDelete(id); },
             onConfirmDelete: removeAccount,
             onCancelDelete: () => setConfirmDelete(null),
-            onRequestLogin: (target) => { setConfirmDelete(null); setLoginConfirm(target); },
+            onRequestLogin: (target) => {
+              setConfirmDelete(null);
+              const server = target === NEW_LOGIN_ACCOUNT ? snapshot.defaultLoginServer : snapshot.accounts.find((a) => a.id === target)?.loginServer;
+              setLoginConfirm({ target, server, revision: snapshot.revision });
+            },
             onConfirmLogin: confirmLogin,
             onCancelLoginConfirm: () => setLoginConfirm(null),
             onCancelLogin: cancelLogin,
@@ -1758,10 +1907,11 @@ function DevinProviderSection({ client }) {
 
         // 4. 高级设置
         h('div', { className: 'ddp-tabpanel', style: { display: tab === 'advanced' ? 'flex' : 'none' }, hidden: tab !== 'advanced' },
-          h(SettingsCard, { settings: snapshot.settings, disabled, onSave: saveGlobalSettings }))));
+          h(SettingsCard, { settings: snapshot.settings, disabled, onSave: saveGlobalSettings, text }))));
 }
 
 function FusionPillEntry({ client, sessionId = '', store }) {
+  const text = client.text ?? zhText;
   const state = react.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const provider = state.current?.provider ?? null;
   const modelId = state.current?.model ?? '';
@@ -1776,39 +1926,46 @@ function FusionPillEntry({ client, sessionId = '', store }) {
   const triggerRef = react.useRef(null);
   const popRef = react.useRef(null);
   const aliveRef = react.useRef(true);
+  const readSequence = react.useRef(0);
   react.useEffect(() => () => { aliveRef.current = false; }, []);
 
   const toPillData = (snap, forSessionId = sid) => ({
     sessionId: forSessionId,
-    config: snap.fusion?.config ?? {},
-    options: snap.fusion?.options ?? { leads: [], sidekicks: [] },
+    fusion: snap.fusion,
+    lastRequestUsage: forSessionId ? snap.lastRequestUsage : undefined,
     fastMode: Boolean(snap.fastMode),
     fastModels: snap.fastModels ?? {},
     accountId: snap.activeAccountId,
+    hasCredential: !Array.isArray(snap.accounts) ? undefined : snap.accounts.some((a) => a.id === snap.activeAccountId && !a.cliArchived && a.hasCredential),
+    enabled: snap.enabled !== false,
     revision: snap.revision
   });
 
   const load = react.useCallback(async () => {
+    const seq = ++readSequence.current;
     try {
       const req = sid ? { op: 'read', sessionId: sid } : { op: 'read' };
       const snap = await client.invoke(req);
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || seq !== readSequence.current) return;
       setData(toPillData(snap, sid));
-    } catch {}
+    } catch {
+      if (aliveRef.current && seq === readSequence.current) setData(null);
+    }
   }, [client, sid]);
 
   react.useEffect(() => {
     if (provider !== 'devin') return undefined;
     void load();
-    if (typeof document === 'undefined') return undefined;
+    if (typeof document === 'undefined') return () => { ++readSequence.current; };
     const onVisible = () => { if (!document.hidden) void load(); };
     document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
+    return () => { ++readSequence.current; document.removeEventListener('visibilitychange', onVisible); };
   }, [provider, load]);
 
   react.useEffect(() => {
-    if (provider !== 'devin' || !fusionActive) setOpen(false);
-  }, [provider, fusionActive, sid]);
+    setOpen(false);
+    setSaveError('');
+  }, [provider, fusionActive, sid, data?.accountId]);
 
   react.useEffect(() => {
     if (!open || typeof document === 'undefined') return undefined;
@@ -1875,28 +2032,33 @@ function FusionPillEntry({ client, sessionId = '', store }) {
     };
   }, [open]);
 
-  if (provider !== 'devin') return null;
-  const cfg = data?.config ?? {};
-  const options = data?.options ?? { leads: [], sidekicks: [] };
-  const role = fusionRoleState(options, draft, setDraft);
+  if (provider !== 'devin' || modelId === 'adaptive' || !data || data.sessionId !== sid || !data.enabled || data.hasCredential === false) return null;
+  const fusion = data.fusion;
+  const cfg = fusion?.config ?? {};
+  const options = fusion?.options ?? { leads: [], sidekicks: [] };
+  const role = fusionRoleState(options, draft, setDraft, text);
+  const saved = fusionRoleState(options, cfg, null, text);
   const fastModels = data?.fastModels ?? {};
-  const fastInfo = fastModels[modelId] ?? fastModels[String(modelId).replace(/-(?=\d)/g, '.')] ?? null;
+  // 设置页可配置参考组合；会话按钮只对当前精确且列于账号目录的快速搭配承诺切换。
+  const fastInfo = fusionActive && !(saved.sidekickSupportsFast && comboInCatalog(fusion)) ? null
+    : fastModels[modelId] ?? fastModels[String(modelId).replace(/-(?=\d)/g, '.')] ?? null;
   if (!fastInfo && !fusionActive) return null;
   const fastOn = data?.sessionId === sid ? Boolean(data?.fastMode) : false;
   const canToggleFast = Boolean(!busy && data?.accountId && sid);
   const leadName = fusionOptionName(options.leads, cfg.lead);
   const sidekickName = fusionOptionName(options.sidekicks, cfg.sidekick);
-  const pairLabel = cfg.lead || cfg.sidekick ? `${leadName} + ${sidekickName}` : '选择搭配';
+  const pairLabel = !saved.selected ? (saved.leads.length ? text('Fusion · 当前搭配不可选', 'Fusion · Current combination unavailable') : text('Fusion · 暂无可选搭配', 'Fusion · No selectable combination'))
+    : !comboInCatalog(fusion) ? `${text('参考', 'Candidate')} · ${leadName} + ${sidekickName}` : `${leadName} + ${sidekickName}`;
   const dirty = JSON.stringify(draft) !== JSON.stringify(cfg);
 
   const toggle = () => { if (!open) { setDraft({ ...cfg }); setSaveError(''); void load(); } setOpen((p) => !p); };
-  const sel = (label, value, opts, onChange) => h('label', { className: 'ddp-pop-field' },
+  const sel = (label, value, opts, onChange, empty) => h('label', { className: 'ddp-pop-field' },
     h('span', { className: 'ddp-pop-field-label' }, label),
     h('select', { className: 'ddp-pop-select', value: value ?? '', disabled: busy || !opts.length, onChange: (e) => onChange(e.target.value) },
-      !opts.some((o) => o.id === '') && h('option', { value: '', disabled: true }, opts.length ? '—' : '无须档位'),
-      opts.map((o) => h('option', { key: o.id, value: o.id }, o.name))));
+      !opts.some((o) => o.id === '') && h('option', { value: '', disabled: true }, opts.length ? '—' : empty || '无须档位'),
+      opts.map((o) => h('option', { key: o.id, value: o.id, disabled: o.disabled }, o.name))));
   const save = async () => {
-    if (!data?.accountId) return;
+    if (!data?.accountId || !dirty || !role.selected) return;
     setBusy(true);
     setSaveError('');
     try {
@@ -1924,12 +2086,12 @@ function FusionPillEntry({ client, sessionId = '', store }) {
     } finally { if (aliveRef.current) setBusy(false); }
   };
 
-  const pillTip = `${leadName}${cfg.leadEffort ? ` (${cfg.leadEffort})` : ''} + ${sidekickName}${cfg.sidekickEffort ? ` (${cfg.sidekickEffort})` : ''} · 点击调整搭配`;
+  const pillTip = `${pairLabel} · ${handoffDescription(fusion?.handoffAvailable, text)}`;
   const footText = !data?.accountId
     ? '请先在设置中选择账号'
     : dirty
       ? '有未保存的搭配改动'
-      : '已选择搭配；实际交接会在聊天中显示';
+      : handoffDescription(fusion?.handoffAvailable, text);
 
   return h('span', { ref: wrapRef, className: 'ddp-fusion-wrap' },
     fastInfo
@@ -1941,8 +2103,8 @@ function FusionPillEntry({ client, sessionId = '', store }) {
         title: !sid
           ? '请先进入具体会话再切换快速模式'
           : fastOn
-            ? `本会话已开启快速模式（映射到 ${fastInfo.label} 模型）· 点击关闭`
-            : `为本会话开启快速模式（按所选思考深度映射到 ${fastInfo.label} 模型）`,
+            ? `${text('本会话已开启快速偏好', 'Fast preference on for this session')}（${fastInfo.label}）`
+            : `${text('优先尝试当前档位的快速变体', 'Prefer a fast variant for this effort, if available')}（${fastInfo.label}）`,
         'aria-label': fastOn ? `关闭本会话快速模式（${fastInfo.label}）` : `开启本会话快速模式（${fastInfo.label}）`,
         onClick: () => void toggleFast()
       }, h('span', { className: 'ddp-fast-icon', 'aria-hidden': 'true' }, '⚡'))
@@ -1952,7 +2114,7 @@ function FusionPillEntry({ client, sessionId = '', store }) {
         ref: triggerRef,
         type: 'button',
         className: 'ddp-fusion-trigger',
-        'data-active': 'true',
+        'data-active': saved.selected && comboInCatalog(fusion) ? 'true' : 'false',
         'aria-expanded': open,
         'aria-haspopup': 'dialog',
         title: pillTip,
@@ -1965,33 +2127,35 @@ function FusionPillEntry({ client, sessionId = '', store }) {
     fusionActive && open ? h('div', { ref: popRef, className: 'ddp-fusion-popover', role: 'dialog', 'aria-label': 'Fusion 搭配设置' },
       h('div', { className: 'ddp-pop-head' },
         h('strong', { className: 'ddp-pop-title' }, 'Devin · Fusion'),
-        h('span', { className: 'ddp-pop-badge', 'data-tone': 'accent' }, '当前激活'),
+        h('span', { className: 'ddp-pop-badge' }, comboInCatalog(fusion) ? text('目录曾列出', 'Previously listed') : text('搭配未确认', 'Unconfirmed')),
         h('button', {
           type: 'button',
           className: 'ddp-pop-close',
           'aria-label': '关闭 Fusion 设置',
           onClick: () => { setOpen(false); triggerRef.current?.focus?.(); }
         }, '×')),
-      h('section', { className: 'ddp-pop-card', 'aria-label': 'Lead 主模型' },
+      h('p', { style: style.muted }, fusionDescription(fusion, text)),
+      role.leads.length ? h('section', { className: 'ddp-pop-card', 'aria-label': 'Lead 主模型' },
         h('div', { className: 'ddp-pop-card-head' },
           h('span', { className: 'ddp-pop-card-title' }, 'Lead 主模型'),
-          h('span', { className: 'ddp-pop-card-hint' }, role.sidekickSupportsFast ? '支持 ⚡ Fast' : '规划与审查')),
+          h('span', { className: 'ddp-pop-card-hint' }, role.sidekickSupportsFast ? (comboInCatalog(fusion) ? text('目录列出 ⚡ Fast', 'Fast listed') : text('⚡ 候选未确认', 'Fast unconfirmed')) : '规划与审查')),
         h('div', { className: 'ddp-pop-grid' },
           sel('模型', draft.lead, role.leads, role.setLead),
-          sel('档位', draft.leadEffort, role.leadEfforts, role.setLeadEffort))),
-      h('section', { className: 'ddp-pop-card', 'aria-label': 'Sidekick 副模型' },
+          sel('档位', draft.leadEffort, role.leadEfforts, role.setLeadEffort))) : h('p', { style: style.muted }, text('暂无可选搭配。请在设置中检查模型目录和筛选。', 'No selectable combinations. Check the catalog and filters in Settings.')),
+      role.leads.length ? h('section', { className: 'ddp-pop-card', 'aria-label': 'Sidekick 副模型' },
         h('div', { className: 'ddp-pop-card-head' },
           h('span', { className: 'ddp-pop-card-title' }, 'Sidekick 副模型'),
-          h('span', { className: 'ddp-pop-card-hint' }, role.sidekickEfforts.length ? '机械实现' : '固定单档')),
+          h('span', { className: 'ddp-pop-card-hint' }, role.selected ? text('所选副模型', 'Selected sidekick') : text('不可选', 'Not selectable'))),
         h('div', { className: 'ddp-pop-grid' },
-          sel('模型', draft.sidekick, role.sidekicks, role.setSidekick),
-          sel('档位', draft.sidekickEffort, role.sidekickEfforts, role.setSidekickEffort))),
+          sel('模型', draft.sidekick, role.sidekicks, role.setSidekick, text('无可选副模型', 'No selectable sidekick')),
+          sel('档位', draft.sidekickEffort, role.sidekickEfforts, role.setSidekickEffort))) : null,
+      h(RecentUsage, { usage: data.lastRequestUsage, session: true, text }),
       saveError ? h('p', { role: 'alert', className: 'ddp-pop-error' }, saveError) : null,
       h('div', { className: 'ddp-pop-foot' },
         h('span', { className: 'ddp-pop-meta' }, footText),
         h('div', { className: 'ddp-pop-actions' },
           h('button', { type: 'button', className: 'ddp-pop-btn', disabled: busy, onClick: () => setOpen(false) }, '关闭'),
-          h('button', { type: 'button', className: 'ddp-pop-btn ddp-pop-btn-primary', disabled: busy || !data?.accountId, onClick: () => void save() }, busy ? '保存中…' : '保存搭配')))) : null);
+          h('button', { type: 'button', className: 'ddp-pop-btn ddp-pop-btn-primary', disabled: busy || !data?.accountId || !role.selected || !dirty, onClick: () => void save() }, busy ? '保存中…' : '保存搭配')))) : null);
 }
 
 export function apply(ctx) {
@@ -2065,7 +2229,10 @@ export function apply(ctx) {
     throw new Error(typeof error === 'string' && error ? error : '远端调用失败。');
   };
 
-  const client = { invoke };
+  // 复用宿主 locale，未提供服务时保留既有中文设置页；不另装 Client 包或加载远程语言资源。
+  let locale;
+  try { locale = ctx.get('locale'); } catch {}
+  const client = { invoke, text: (zh, en) => locale?.resolveText?.({ zh, en }) ?? zh };
 
   try {
     ctx.slots.inject('settings.section', () => ctx.slots.register({

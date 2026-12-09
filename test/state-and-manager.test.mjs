@@ -241,11 +241,12 @@ test('saveAccount rejects unsafe account ids and server URLs', async () => {
 test('saveAccount records unverified identity when online check fails', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'devin-verify-'));
   try {
+    const grants = new Map();
     const controller = new DevinController({
       statePath: join(dir, 'state.json'),
       fetchImpl: async () => { throw new Error('network down'); },
-      readGrant: async () => undefined,
-      writeGrant: async () => {},
+      readGrant: async (id) => grants.get(id),
+      writeGrant: async (id, value) => { grants.set(id, value); },
       deleteGrant: async () => {}
     });
     await controller.store.load();
@@ -437,7 +438,7 @@ test('DevinController 拉取 RPC 目录后用 CLI 补全官方 Fusion 组合表'
       // RPC 不含 Fusion 组合表；补全路径只读取 CLI 的 fusionRoutes。
       cliModelsReader: async () => {
         if (cliUnavailable) throw new Error('CLI unavailable');
-        return { families: [], freeIds: [], prices: {}, fusionRoutes: routes };
+        return { catalogVersion: 2, families: [], freeIds: [], prices: {}, fusionRoutes: routes };
       }
     });
     await controller.store.load();
@@ -453,6 +454,7 @@ test('DevinController 拉取 RPC 目录后用 CLI 补全官方 Fusion 组合表'
     const full = await controller.invoke({ op: 'setHideLegacyModels', revision: pulled.revision, enabled: false });
     const fable = full.fusion.options.leads.find((lead) => lead.id === 'claude-fable-5-2');
     assert.deepEqual(fable.variants, [{ effort: 'high', sidekicks: [{ id: 'gpt-6-luna', efforts: ['high'], fastEfforts: ['high'] }] }]);
+    assert.equal(full.fusion.options.sidekicks.find((s) => s.id === 'gpt-6-luna').unavailable, 'missing');
     // 快照只暴露可持久化字段
     assert.equal(Object.hasOwn(pulled.fusion.config, 'fastAllowed'), false);
     cliUnavailable = true;
@@ -492,6 +494,7 @@ test('DevinController persists hideLegacyModels (default true), preserves it on 
     await controller.store.load();
 
     const snap0 = await controller.invoke({ op: 'read' });
+    const changesAfterBindingMigration = onChangeCalls;
     assert.equal(snap0.settings.hideLegacyModels, true);
     assert.ok(snap0.catalogs[0].legacyCount > 0);
     assert.ok(snap0.catalogs[0].visibleCount < snap0.catalogs[0].count);
@@ -505,7 +508,7 @@ test('DevinController persists hideLegacyModels (default true), preserves it on 
     const snap1 = await controller.invoke({ op: 'setHideLegacyModels', revision: snap0.revision, enabled: false });
     assert.equal(snap1.settings.hideLegacyModels, false);
     assert.equal(snap1.catalogs[0].visibleCount, snap1.catalogs[0].count);
-    assert.equal(onChangeCalls, 1);
+    assert.equal(onChangeCalls - changesAfterBindingMigration, 1);
 
     // 保存保活/服务设置时未传 hideLegacyModels 不得误覆盖回 true
     const snap2 = await controller.invoke({

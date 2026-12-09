@@ -44,6 +44,7 @@ test('插件卸载后重新启用仍注册 devin 模型路由（DSH 0.2.3-alpha.
   const dir = mkdtempSync(join(tmpdir(), 'devin-apply-'));
   const statePath = join(dir, 'state.json');
   const state = initialState();
+  root.provide('credentials', { readRecord: async () => ({kind:'grant',payload:{key:'fixture-lifecycle',server:'https://server.codeium.com'}}) });
   state.accounts.push({ id: 'a1', label: 'Test', authMode: 'api-key', credentialStored: true });
   state.activeAccountId = 'a1';
   writeFileSync(statePath, JSON.stringify(state));
@@ -83,8 +84,10 @@ test('插件卸载后重新启用仍注册 devin 模型路由（DSH 0.2.3-alpha.
     try {
       await waitFor(hasDevin, '重新启用注册 devin 路由');
       const models = await llm.listModels('devin');
+      assert.ok(models.length > 0, '启用后应发布目录，不允许空数组掩盖兼容性问题');
       for (const model of models) {
-        assert.ok(model.contextWindow - model.maxTokens > 65536, `${model.id} 缺少压缩压力预算`);
+        const resolved = await llm.resolveModelInfo('devin', model.id);
+        assert.ok(resolved.context?.contextWindow - resolved.defaultMaxTokens > 65536, `${model.id} 缺少压缩压力预算`);
       }
     } finally {
       second.dispose();
@@ -123,9 +126,11 @@ test('Alpha 3 Host offers Devin Sidekick only to agents on the active Fusion rou
   await root.plugin(nativeRoot);
   const llm = new LlmRuntime(root, {});
   let spawnAvailable = true;
+  let maxDepth = 1;
   root.provide('subagents', {
     getProvider: name => name === 'spawn' && spawnAvailable
       ? { capabilities: { agentOptions: true, depthLimit: true } } : undefined,
+    resolveMaxDepth: () => maxDepth,
     startActivation: () => assert.fail('no credential or subagent should be used in the fixture')
   });
 
@@ -133,6 +138,7 @@ test('Alpha 3 Host offers Devin Sidekick only to agents on the active Fusion rou
   state.accounts.push({ id: 'a1', label: 'Test', authMode: 'api-key', credentialStored: true });
   state.activeAccountId = 'a1';
   state.fusion.a1 = { sidekick: 'swe-2-1' };
+  root.provide('credentials', { readRecord: async () => ({kind:'grant',payload:{key:'fixture-identity-a',server:'https://server.codeium.com'}}) });
   const statePath = join(dir, 'state.json');
   writeFileSync(statePath, JSON.stringify(state));
   const fiber = root.plugin(plugin, { statePath, devinCliPath: '' });
@@ -156,6 +162,43 @@ test('Alpha 3 Host offers Devin Sidekick only to agents on the active Fusion rou
   assert.equal(toolFor(lead), undefined);
   spawnAvailable = true;
   assert.equal(toolFor(lead), sidekick);
+  maxDepth = 0;
+  assert.equal(toolFor(lead), undefined);
   await fiber.dispose();
   assert.equal(toolFor(lead), undefined);
+});
+
+test('宿主账号换绑时，之前 prepare 的调用不能用新身份发送旧请求', { skip: !hasDshRuntime }, async () => {
+  const { Context } = await import('@deepseek-ai/cordis');
+  const { LlmRuntime } = await import('@deepseek-ai/dsh-llm');
+  const { initialState } = await import('../src/state.mjs');
+  const plugin = await import('../src/index.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'devin-inflight-identity-'));
+  const root = new Context();
+  const llm = new LlmRuntime(root, {});
+  const state = initialState();
+  state.accounts = [{id:'fixture',label:'Fixture',authMode:'api-key',credentialStored:true}];
+  state.activeAccountId = 'fixture';
+  writeFileSync(join(dir,'state.json'), JSON.stringify(state));
+  let grantKey = 'fixture-A';
+  root.provide('credentials', {readRecord: async () => ({kind:'grant',payload:{key:grantKey,server:'https://server.codeium.com'}})});
+  const nativeFetch = globalThis.fetch;
+  let outgoing = 0;
+  globalThis.fetch = async url => { if (String(url).endsWith('/GetChatMessage')) outgoing++; return new Response(null,{status:503}); };
+  try {
+    await root.plugin(plugin, {statePath:join(dir,'state.json'),devinCliPath:''});
+    await waitFor(()=>llm.listProviders().some(p=>p.id==='devin'),'注册测试路由');
+    const prepared = await llm.prepareCall({provider:'devin',model:'swe-2-1'});
+    grantKey = 'fixture-B';
+    const chunks = [];
+    for await(const c of prepared.stream({...prepared.config,sessionId:'offline-binding',messages:[{role:'user',content:[{type:'text',text:'test'}]}]})) chunks.push(c);
+    assert.equal(outgoing,0);
+    assert.ok(chunks.some(c=>c.type==='finish' && c.reason?.kind==='error'));
+    await llm.prepareCall({provider:'devin',model:'swe-2-1'});
+  } finally {
+    await root.fiber.dispose();
+    globalThis.fetch = nativeFetch;
+    const {rmSync}=await import('node:fs');
+    rmSync(dir,{recursive:true,force:true});
+  }
 });

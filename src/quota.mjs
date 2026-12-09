@@ -5,6 +5,7 @@ export const SIGNED_OUT_MESSAGE = 'Devin 登录已失效，请重新登录';
 export function userStatus(key, server = DEFAULT_SERVER, { fetchImpl = fetch, signal } = {}) {
   return fetchImpl(server + USER_STATUS_RPC, {
     method: 'POST',
+    redirect: 'error', // Never forward a credential-bearing body to a redirect target.
     headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1' },
     body: JSON.stringify({
       metadata: {
@@ -80,7 +81,10 @@ function isoFromEpoch(value) {
 export function parseUsageResponse(u = {}, { freeIds = [], configError = '' } = {}) {
   const st = u.planStatus ?? {};
   const info = st.planInfo ?? {};
-  const num = (v) => (typeof v === 'number' ? v : typeof v === 'string' && v.trim() && !isNaN(Number(v)) ? Number(v) : 0);
+  const num = (v) => {
+    const n = typeof v === 'string' && v.trim() ? Number(v) : v;
+    return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : undefined;
+  };
   const windows = [];
   const planEnd = isoFromEpoch(st.planEnd);
   const quotaStrategy = info.billingStrategy === 'BILLING_STRATEGY_QUOTA';
@@ -89,16 +93,15 @@ export function parseUsageResponse(u = {}, { freeIds = [], configError = '' } = 
     ['1d', '每日额度（24 小时）', st.dailyQuotaRemainingPercent, st.dailyQuotaResetAtUnix, info.hideDailyQuota],
     ['7d', '每周额度（7 天）', st.weeklyQuotaRemainingPercent, st.weeklyQuotaResetAtUnix, info.hideWeeklyQuota]
   ]) {
-    const at = num(reset);
-    if (hide || ((left === undefined || left === null) && !(quotaStrategy && at > 0))) continue;
-    const remainingPercent = Math.min(100, Math.max(0, num(left)));
-    const usedPercent = Math.min(100, Math.max(0, 100 - remainingPercent));
+    const resetsAt = isoFromEpoch(reset);
+    const value = num(left);
+    if (hide || (value === undefined && !(quotaStrategy && resetsAt))) continue;
+    const remainingPercent = value === undefined ? undefined : Math.min(100, value);
     windows.push({
       kind,
       label,
-      usedPercent,
-      remainingPercent,
-      ...(at > 0 ? { resetsAt: isoFromEpoch(at) } : {}),
+      ...(remainingPercent !== undefined ? { remainingPercent, usedPercent: 100 - remainingPercent } : {}),
+      ...(resetsAt ? { resetsAt } : {}),
       ...(freeIds.length ? { notModels: freeIds } : {})
     });
   }
@@ -106,13 +109,12 @@ export function parseUsageResponse(u = {}, { freeIds = [], configError = '' } = 
   const limit = num(st.acuLimit);
   if (limit > 0) {
     const used = num(st.acuConsumed);
-    const usedPercent = Math.min(100, (100 * used) / limit);
+    const usedPercent = used === undefined ? undefined : Math.min(100, (100 * used) / limit);
     windows.push({
       kind: 'acu',
       label: '周期 ACU 用量',
-      usedPercent,
-      remainingPercent: Math.max(0, 100 - usedPercent),
-      detail: { used: +used.toFixed(2), limit: +limit.toFixed(2), unit: 'ACUs' },
+      ...(usedPercent !== undefined ? { usedPercent, remainingPercent: 100 - usedPercent } : {}),
+      detail: { ...(used !== undefined ? { used: +used.toFixed(2) } : {}), limit: +limit.toFixed(2), unit: 'ACUs' },
       ...(planEnd ? { resetsAt: planEnd } : {})
     });
   }
@@ -138,7 +140,11 @@ export async function fetchUsage(key, server = DEFAULT_SERVER, opts = {}) {
     return { expired: true, error: SIGNED_OUT_MESSAGE, windows: [] };
   }
   if (!res.ok) {
-    return { error: failure(res.status, text).message, windows: [] };
+    // Values from a failed quota response may echo a credential, account or prompt.
+    // Preserve the useful HTTP diagnosis without caching arbitrary response text.
+    const message = res.status === 403 ? 'Devin 未授予此账号读取额度的权限'
+      : res.status === 429 ? 'Devin 额度接口暂时限流，请稍后刷新' : 'Devin 额度读取失败';
+    return { error: `${message}（HTTP ${res.status}）`, windows: [] };
   }
   let u = {};
   try {

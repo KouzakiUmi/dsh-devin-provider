@@ -10,30 +10,32 @@ import { AssistantMessageEventStream, InMemoryCredentialStore, calculateCost } f
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
 import { DevinController } from './manager.mjs';
 import { FUSION_MODEL_ID, ROUTE_ID, assertAccountId } from './state.mjs';
-import { fusionCatalogOf, getModelRows, profileFor } from './catalog.mjs';
+import { catalogStatus, fusionCatalogOf, getModelRows, profileFor } from './catalog.mjs';
 import { devinRemote } from './remote.mjs';
 import { applyModelDefaults, captureModelDefaults, describeModelDefaults, getModelDefaults } from './model-defaults.mjs';
 import { createAdapterLease, leasedStream } from './adapter-lease.mjs';
 import { createDevinAdapter } from './devin-adapter.mjs';
 import { forgetSigTypes, forgetThoughts } from './devin-wire.mjs';
-import { registerFusionHandoff } from './fusion-handoff.mjs';
+import { getSpawnReady, registerFusionHandoff } from './fusion-handoff.mjs';
+import { createRecentUsage } from './recent-usage.mjs';
 
 export const name = 'dsh-devin-provider';
 export const inject = ['llm'];
 export const Config = z.object({
   statePath: z.string().description('账号元数据文件（不存密钥）；默认使用用户目录').default(''),
-  devinCliPath: z.string().description('可选：devin CLI 原生可执行文件绝对路径').default('')
+  devinCliPath: z.string().description('可选：官方 devin CLI 可执行文件的绝对路径。Desktop 用户可选随包 devin；不要选 devin-desktop 编辑器启动器。').default('')
 });
 
-function routingFingerprint(routes, models, facts, defaults, families, owner, fusion) {
+function routingFingerprint(routes, profile, facts, defaults, owner, fusion) {
   return JSON.stringify([
     routes,
-    models,
+    profile.models,
     [...facts.entries()].map(([id, row]) => [id, row.enabled, row.legacy === true, row.effective]),
     [...defaults.entries()],
-    families.map((family) => [family.uid, family.aliases, family.models.map((model) => model?.id)]),
-    [owner.id, owner.authMode, owner.server, owner.apiKeyRef],
-    fusion
+    profile.families.map((family) => [family.uid, family.aliases, family.models.map((model) => model?.id)]),
+    [owner.id, owner.authMode, owner.server, owner.apiKeyRef, owner.bindingId, owner.boundServer],
+    fusion && [fusion.config, fusion.routeUid, fusion.fastRouteUid, fusion.state, fusion.source],
+    profile.adaptive, profile.pricingByUid
   ]);
 }
 
@@ -163,6 +165,13 @@ export function apply(ctx, config) {
 
   const managedAdapter = new ManagedAdapter();
   const sidekickRuns = new Map();
+  const usageIsCurrent = held => {
+    if (!held || currentGeneration !== held || controller.disposed) return false;
+    const state = controller.store.current;
+    const owner = state?.accounts.find(a => a.id === state.activeAccountId);
+    return state?.enabled !== false && !!owner && owner.id === held.owner.id && owner.bindingId === held.owner.bindingId;
+  };
+  controller.getSessionUsage = sid => currentGeneration && usageIsCurrent(currentGeneration) ? currentGeneration.usage.get(sid) : undefined;
 
   // 注册句柄挂在当前 fiber 的 effect 上，与 Core LlmRuntime 自身的注册方式一致：
   // 卸载时由 fiber 回收；异步初始化晚于卸载时，迟到的注册会被 Core 以 INACTIVE_EFFECT 拒绝。
@@ -188,9 +197,11 @@ export function apply(ctx, config) {
     let previous;
     try {
       const state = structuredClone(controller.store.current);
-      const { selection: fusion } = fusionCatalogOf(state, state.activeAccountId);
-      const profile = profileFor(state, fusion);
-      const nextDefaults = captureModelDefaults(state);
+      const status = catalogStatus(state, state.activeAccountId);
+      const rows = getModelRows(state, state.activeAccountId, status);
+      const { selection: fusion } = fusionCatalogOf(state, state.activeAccountId, status);
+      const profile = profileFor(state, fusion, { status, rows });
+      const nextDefaults = captureModelDefaults(state, rows);
       const routes = profile ? [ROUTE_ID] : [];
       previous = currentGeneration;
 
@@ -203,10 +214,10 @@ export function apply(ctx, config) {
         return;
       }
 
-      const facts = new Map(getModelRows(state, state.activeAccountId).map((row) => [row.id, row]));
+      const facts = new Map(rows.map((row) => [row.id, row]));
       facts.set(FUSION_MODEL_ID, { id: FUSION_MODEL_ID, enabled: true, effective: { toolsEnabled: true } });
       const owner = state.accounts.find((a) => a.id === state.activeAccountId);
-      const fingerprint = routingFingerprint(routes, profile.models, facts, nextDefaults, profile.families, owner, fusion);
+      const fingerprint = routingFingerprint(routes, profile, facts, nextDefaults, owner, fusion);
       if (registration && previous?.fingerprint === fingerprint) {
         controller.appliedAccount = owner
           ? { id: owner.id, displayName: owner.identity?.email || owner.identity?.name || owner.label }
@@ -219,13 +230,15 @@ export function apply(ctx, config) {
         {
           profile,
           facts,
-          resolveCredential: () => controller.resolveCredential(owner),
+          resolveCredential: () => controller.resolveInferenceCredential(owner),
           keepaliveConfig: () => controller.store.current?.settings?.cacheKeepalive,
+          canKeepalive: () => !!nextGeneration && usageIsCurrent(nextGeneration) && controller.store.current?.settings?.cacheKeepalive?.enabled === true,
+          onRequestUsage: sample => { if (nextGeneration && usageIsCurrent(nextGeneration)) nextGeneration.usage.record(sample); },
           resolveFusion: () => fusion,
           resolveSidekickRun: (id, model) => {
             const run = sidekickRuns.get(id);
             if (!run) return undefined;
-            if (run.ownerId !== owner.id || run.model !== model) throw new Error('Devin Sidekick 账号或模型已切换');
+            if (run.ownerId !== owner.id || run.bindingId !== owner.bindingId || run.model !== model) throw new Error('Devin Sidekick 账号或模型已切换');
             return run;
           },
           resolveFastMode: (sessionId) => {
@@ -243,7 +256,7 @@ export function apply(ctx, config) {
         await nextAdapter.dispose();
         return;
       }
-      nextGeneration = { adapter: nextAdapter, defaults: nextDefaults, fingerprint, owner, profile, fusion };
+      nextGeneration = { adapter: nextAdapter, defaults: nextDefaults, fingerprint, owner, profile, fusion, usage: createRecentUsage() };
       nextGeneration.lease = createAdapterLease(
         async () => {
           try {
@@ -290,9 +303,14 @@ export function apply(ctx, config) {
   ctx.inject(['tools', 'subagents'], (scope) => {
     const hasToolRegistry = typeof scope.tools.setRoot === 'function';
     if ((!hasToolRegistry && typeof scope.tools.resolve !== 'function') || typeof scope.subagents.startActivation !== 'function') return;
+    scope.effect(() => {
+      const ready = () => getSpawnReady(scope.subagents);
+      controller.handoffAvailable = ready;
+      return () => { if (controller.handoffAvailable === ready) controller.handoffAvailable = undefined; };
+    });
     scope.effect(() => registerFusionHandoff(scope, {
       runs: sidekickRuns,
-      resolveCredential: (owner) => controller.resolveCredential(owner),
+      resolveCredential: (owner) => controller.resolveInferenceCredential(owner),
       live: (sessionId) => currentGeneration && {
         generation: currentGeneration,
         owner: currentGeneration.owner,
@@ -325,10 +343,16 @@ export function apply(ctx, config) {
     )
   );
   ctx.plugin(DevinService);
-  ctx.on('credentials/reference-updated', () => controller.clearCaches());
-  ctx.on('credentials/record-updated', () => controller.clearCaches());
+  // Writes performed by this plugin also emit these events. The controller serializes reconciliation;
+  // do not await our own pending mutation inside a credential-store notification.
+  ctx.on('credentials/reference-updated', ref => { controller.onCredentialChanged('reference', ref); });
+  ctx.on('credentials/record-updated', key => {
+    const owner = controller.store.current?.accounts.find(a => credentialKey(name, a.id) === key);
+    if (owner) controller.onCredentialChanged('record', owner.id);
+  });
 
   controller.ready = controller.store.load().then(async () => {
+    await controller.syncBindings(undefined, { notify: false });
     await controller.ensureQuotaCacheLoaded();
     controller.startBackgroundRefresh();
     return queueRoutingUpdate();

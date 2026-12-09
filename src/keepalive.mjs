@@ -15,6 +15,7 @@ let timers = realTimers;
 const now = () => (timers.now ?? Date.now)();
 
 const keeps = new Map();
+const requests = new Map();
 const firsts = new Map();
 const FIRSTS_KEPT = 256;
 
@@ -75,6 +76,7 @@ export function keepaliveKey(context, options = {}) {
 }
 
 export function stopKeepalive(id) {
+  requests.delete(id);
   const k = keeps.get(id);
   if (!k) return;
   keeps.delete(id);
@@ -83,7 +85,18 @@ export function stopKeepalive(id) {
 }
 
 export function stopAllKeepalive() {
+  requests.clear();
   for (const id of [...keeps.keys()]) stopKeepalive(id);
+}
+
+// Only the latest foreground request for a conversation may schedule a warmup.
+// A switch/dispose while it is in flight invalidates the ticket even before it has a timer.
+export function beginKeepaliveRequest(id) {
+  stopKeepalive(id);
+  const marker = {};
+  requests.set(id, marker);
+  const current = () => requests.get(id) === marker;
+  return { current, release: () => { if (current()) requests.delete(id); } };
 }
 
 export function keeping() {
@@ -100,7 +113,7 @@ function hookExit() {
 export async function pingOnce(server, key, body, signal, fetchImpl = fetch) {
   let res;
   try {
-    res = await fetchImpl(server + CHAT_RPC, { method: 'POST', headers: rpcHeaders(key, body), body, signal });
+    res = await fetchImpl(server + CHAT_RPC, { method: 'POST', headers: rpcHeaders(key, body), body, signal, redirect: 'error' });
   } catch (e) {
     return { status: 0, error: String(e?.message || e || 'fetch failed') };
   }
@@ -132,7 +145,7 @@ export async function pingOnce(server, key, body, signal, fetchImpl = fetch) {
 }
 
 export function scheduleKeepalive(keep, key, server, pingBytes, sentAt = now(), fetchImpl = fetch) {
-  const { id, interval, max } = keep;
+  const { id, interval, max, stillAuthorized } = keep;
   if (!pingBytes) return;
   stopKeepalive(id);
   while (keeps.size >= KEEPALIVE_KEPT) stopKeepalive(keeps.keys().next().value);
@@ -147,6 +160,12 @@ export function scheduleKeepalive(keep, key, server, pingBytes, sentAt = now(), 
   const run = async () => {
     k.timer = null;
     if (keeps.get(id) !== k) return;
+    if (stillAuthorized) {
+      let authorized = false;
+      try { authorized = await stillAuthorized(); } catch { /* Lost access: do not send a stale ping. */ }
+      if (keeps.get(id) !== k) return;
+      if (!authorized) return stopKeepalive(id);
+    }
     k.n++;
     const ctl = (k.ctl = new AbortController());
     const at = now();

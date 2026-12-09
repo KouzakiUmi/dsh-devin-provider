@@ -74,7 +74,8 @@ export function normalizeIdentity(value) {
 
 export function account(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('账号格式错误');
-  const allowed = ['id', 'label', 'authMode', 'apiKeyRef', 'server', 'identity', 'loggedAt', 'credentialStored', 'identityVerified'];
+  const allowed = ['id', 'label', 'authMode', 'apiKeyRef', 'server', 'identity', 'loggedAt', 'credentialStored', 'identityVerified',
+    'cliArchived', 'bindingKey', 'bindingId', 'boundServer', 'needsCatalogRefresh'];
   if (Object.keys(input).some((k) => !allowed.includes(k))) {
     throw new Error('账号数据包含不支持的字段或明文凭据');
   }
@@ -92,6 +93,11 @@ export function account(input) {
     apiKeyRef = input.apiKeyRef;
   }
   const server = normalizeServerUrl(input.server);
+  const boundServer = normalizeServerUrl(input.boundServer);
+  if ((input.bindingKey !== undefined && !(typeof input.bindingKey === 'string' && /^[0-9a-f]{64}$/.test(input.bindingKey))) ||
+      (input.bindingId !== undefined && !(typeof input.bindingId === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(input.bindingId)))) {
+    throw new Error('账号绑定标记格式错误');
+  }
   const identity = normalizeIdentity(input.identity);
   const loggedAt = typeof input.loggedAt === 'string' ? input.loggedAt : '';
   const credentialStored = input.credentialStored === true;
@@ -99,6 +105,11 @@ export function account(input) {
     id: input.id,
     label: input.label.trim(),
     authMode,
+    ...(authMode === 'cli' && input.cliArchived === true ? { cliArchived: true } : {}),
+    ...(input.needsCatalogRefresh === true ? { needsCatalogRefresh: true } : {}),
+    ...(input.bindingKey ? { bindingKey: input.bindingKey } : {}),
+    ...(input.bindingId ? { bindingId: input.bindingId } : {}),
+    ...(boundServer ? { boundServer } : {}),
     ...(apiKeyRef ? { apiKeyRef } : {}),
     ...(server ? { server } : {}),
     ...(Object.keys(identity).length ? { identity } : {}),
@@ -310,10 +321,16 @@ export function validateState(value) {
   if (!Array.isArray(value.accounts) || value.accounts.length > 50) throw new Error('账号状态格式不兼容');
   const accounts = value.accounts.map(account);
   if (new Set(accounts.map((a) => a.id)).size !== accounts.length) throw new Error('账号 ID 重复');
-  const activeAccountId = value.activeAccountId ?? null;
+  let activeAccountId = value.activeAccountId ?? null;
   if (activeAccountId !== null && !accounts.some((a) => a.id === activeAccountId)) {
     throw new Error('所选账号不存在');
   }
+  // 0.1.8 的多张 CLI 卡都读取同一个文件。保留原选中（否则第一张）作为动态槽，
+  // 其余保留 ID、备注、逐模型和 Fusion 偏好供用户重新绑定；绝不提升已经归档的卡。
+  const cli = accounts.filter((a) => a.authMode === 'cli' && !a.cliArchived);
+  const slot = cli.find((a) => a.id === activeAccountId) ?? cli[0];
+  for (const a of cli) if (a !== slot) a.cliArchived = true;
+  if (accounts.some((a) => a.id === activeAccountId && a.cliArchived)) activeAccountId = null;
   const enabled = value.enabled === undefined ? true : value.enabled;
   if (typeof enabled !== 'boolean') throw new Error('Provider 启用状态必须是布尔值');
   const rawSettings = value.settings && typeof value.settings === 'object' && !Array.isArray(value.settings) ? value.settings : {};
@@ -341,6 +358,7 @@ export function validateState(value) {
 }
 
 export const revision = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const CURRENT_STATE = Symbol('apply to latest state');
 
 export class StateStore {
   constructor(path) {
@@ -377,11 +395,18 @@ export class StateStore {
     this.queue = operation.catch(() => {});
     return operation;
   }
-  mutate(expectedRevision, change, { signal } = {}) {
+  // Read/validate the latest queued state inside the change callback; used by local binding
+  // rechecks and cache updates. User settings still require an exact optimistic revision.
+  updateCurrent(change, options) { return this.mutate(CURRENT_STATE, change, options); }
+
+  mutate(expectedRevision, change, { signal, beforeCommit } = {}) {
     const operation = this.queue.then(async () => {
       signal?.throwIfAborted();
-      if (expectedRevision !== revision(this.current)) throw new Error('设置已改变，请刷新后重试');
-      const next = validateState(change(structuredClone(this.current)));
+      if (expectedRevision !== CURRENT_STATE && expectedRevision !== revision(this.current)) throw new Error('设置已改变，请刷新后重试');
+      // null means that a checked internal background update found nothing to commit.
+      const candidate = change(structuredClone(this.current));
+      if (candidate === null) return this.current;
+      const next = validateState(candidate);
       await mkdir(dirname(this.path), { recursive: true });
       signal?.throwIfAborted();
       const lockPath = `${this.path}.lock`;
@@ -408,6 +433,8 @@ export class StateStore {
         }
         await writeFile(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600, signal });
         signal?.throwIfAborted();
+        // Fail validation, conflicts and I/O preparation BEFORE changing the credential store.
+        if (beforeCommit) await beforeCommit();
         await rename(temp, this.path);
         this.diskRevision = revision(next);
       } catch (error) {

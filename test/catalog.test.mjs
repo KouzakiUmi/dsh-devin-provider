@@ -98,8 +98,11 @@ test('listed collapses families, filters fast/priority models & marks free/price
 
   const opus = entries.find((m) => m.id === 'claude-opus-5-5');
   assert.ok(opus);
-  assert.deepEqual(opus.cost, { input: 4, output: 20, cache: { read: 0.2 } });
-  assert.deepEqual(opus.fastCost, { input: 8, output: 40, cache: { read: 0.4 } });
+  // Only Medium is quoted. Neither the ordinary nor the Fast quote applies to all efforts.
+  assert.equal(opus.cost, undefined);
+  assert.equal(opus.pricingState, 'partial');
+  assert.equal(opus.fastCost, undefined);
+  assert.equal(opus.fastPricingState, 'partial');
 
   const glm1m = entries.find((m) => m.id === 'glm-5-2-1m');
   assert.ok(glm1m);
@@ -116,7 +119,7 @@ test('listed collapses families, filters fast/priority models & marks free/price
 });
 
 test('listed marks partially-free and mixed-price families', () => {
-  const free = new Set(['swe-2-high']);
+  const free = new Set(['swe-2-max']); // independent of the two distinct paid effort quotes below
   const prices = new Map([
     ['swe-2-medium', { input: 1, output: 2, cache: { read: 0 } }],
     ['swe-2-high', { input: 3, output: 4, cache: { read: 0 } }]
@@ -133,9 +136,7 @@ test('listed marks partially-free and mixed-price families', () => {
 test('protobuf GetCliModelConfigs parsers read images, free tier, prices, and families', () => {
   const floatBytes = new Uint8Array(4);
   new DataView(floatBytes.buffer).setFloat32(0, 3.5, true);
-  const priceMsg = new PB().str(1, 'Input').bytes(2, floatBytes).str(3, '1M tokens').done();
-  // Wait: PB.bytes writes wire type 2, whereas field 2 in priceMsg is fixed32 (wire type 5)!
-  // Let's hand-encode wire type 5 for field 2: tag = (2 << 3) | 5 = 0x15
+  // Field 2 is fixed32 (wire type 5); PB.bytes would write a different wire type.
   const fixedPrice = Uint8Array.from([
     ...new PB().str(1, 'Input').done(),
     0x15, ...floatBytes,

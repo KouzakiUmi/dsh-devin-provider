@@ -10,7 +10,7 @@
 [![CI](https://github.com/KouzakiUmi/dsh-devin-provider/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KouzakiUmi/dsh-devin-provider/actions/workflows/ci.yml)
 [![MIT](https://img.shields.io/badge/license-MIT-64748b)](LICENSE)
 
-[快速开始](#快速开始) · [主要功能](#主要功能) · [使用条件](#使用条件) · [开发与发布](docs/development.md) · [更新记录](CHANGELOG.md)
+[快速开始](#快速开始) · [主要功能](#主要功能) · [与 Devin Desktop 的能力区别](docs/desktop-capabilities.md) · [开发与发布](docs/development.md) · [更新记录](CHANGELOG.md)
 
 </div>
 
@@ -38,27 +38,30 @@ dsh plugin --profile web add "<tarball 的绝对路径>"
 2. 首次接入后在账号卡片刷新模型目录与额度；模型卡片按需调整上下文长度、输出上限、温度、图片输入、工具调用与思考档位。
 3. 在 DSH 模型选择器中选择 `devin` 路由，开始使用。
 
-安装／更新后按部署方式重新启动或重载 DSH，让 Host 插件重新加载。npm 徽章显示 npm 上实际发布的版本；GitHub Release 中的 `dsh-devin-provider-<version>.tgz` 与 npm 发布归档由同一次 CI 运行生成。
+在 DSH 插件管理器中更新后，以结果为准：已应用则无需重启，提示重启时再重启。npm 徽章显示已发布版本，本地构建不等于发布到 npm。
 
 ## 主要功能
 
 1. **多种账号接入方式**
    - **浏览器 PKCE 登录**：生成官方 `app.devin.ai/auth/cli/continue` 授权链接，通过本机 `127.0.0.1` 临时回调交换 `sessionToken`（经 `ExchangeDevinCLIPKCECode`）。
-   - **导入本机 `devin` CLI 登录**：只读读取 `%APPDATA%\devin\credentials.toml`（或 `$XDG_DATA_HOME/devin/credentials.toml`），每次请求动态读取最新凭据，不改动 CLI 自身文件。
-   - **API Key / Session Token（`cog_…` / `devin-session-token$…`）**：加密保存至 DSH 凭据存储（`ctx.credentials.modifyRecord`）或受保护隔离凭据文件，不落入 `state.json`。
+   - **跟随本机 CLI 登录**：只读当前 `devin` 的登录，切换 CLI 登录不是在插件内保存了第二套独立凭据。要长期并列使用工作号和个人号，应分别进行浏览器登录或配置独立凭据。
+   - **API Key / Session Token（`cog_…` / `devin-session-token$…`）**：保存至 DSH 凭据存储或受保护的回退文件，不写入账号元数据。更换服务地址必须重新确认绑定，不会把旧密钥静默发给新服务。
    - **DSH 凭据引用名**：引用环境变量或 `.credentials.yaml` 中的键名（如 `DEVIN_API_KEY`）。
 2. **订阅额度与重置倒计时**
-   - 调用 `GetUserStatus` 展示每日（24 小时）与每周（7 天）配额剩余比例、周期 ACU 用量、超额余额与周期结束时间，并对有效重置时间提供本地实时倒计时。
-   - 自动标注不计额度的免费模型（如 `GetCliModelConfigs` 中 `model_cost_tier === 4` 的变体）。
+   - 调用 `GetUserStatus` 展示每日（24 小时）与每周（7 天）配额剩余比例、周期 ACU 用量、超额余额与周期结束时间，并对有效重置时间提供本地实时倒计时。有关账号级 GPT 分摊和 Fast/Priority 不适用等条件，参见[Devin 官方账务说明](https://docs.devin.ai/admin/billing/chatgpt)；插件不会替你更改付款来源。
+   - 区分账号目录明确标识的免费档与价格未知。没有返回读数时只显示已知的上限或重置时间，不推算为“用完”或“充足”。最近一次模型请求的美元估算不是官方账单；账号额度、ACU 与美元不是同一个单位。
 3. **模型家族折叠与逐模型参数覆盖**
    - 按模型家族折叠展示（如 `swe-2`、`claude-opus-5-5`、`gpt-6-sol`），保留 `-fast`/`-priority` 等加速档位与无思考变体，并由 DSH 思考档位自动映射到对应变体 ID（含 DSH `off` ↔ Devin `none` 映射）。
-   - 支持从 `GetCliModelConfigs`（及 `devin models list` 回退）同步账号实时模型目录。
+   - 支持从 `GetCliModelConfigs`（及 `devin models list` 补全/回退）同步账号模型目录。内置参考清单不证明有权限、免费或某项能力不存在。
+   - **Adaptive**：在当前账号目录明确列出时可选，由 Devin 逐次分配实际模型，不是 DSH 子代理。部分账号的 RPC 目录不包含该项，此时须在宿主提供官方 CLI（PATH 或插件配置 `devinCliPath` 的可执行文件绝对路径），再刷新目录。Desktop 用户可选随包的 **`devin` 编码代理**，不是 `devin-desktop` 编辑器启动器。选中后分配失败会报错，不会静默改用另一个模型。按底层模型的单价无法反推出 Adaptive 的结算价。
    - 默认「仅显示最新代」：按插件随版本提供的厂商代际清单筛选，保留已核实的同代分支。不在 Devin 目录中的最新代不会被旧款替代；关闭开关可显示完整账号目录。筛选同时应用于聊天模型和 Fusion 搭配。
    - 支持逐模型启用/停用，以及覆盖 `contextWindow`、`maxTokens`、`temperature`、`imageInput`、`toolsEnabled`、`reasoningEfforts` 与 `defaultReasoning`，并支持一键恢复默认。输出上限默认不超过上下文的 3/4，为大上下文模型保留 DSH 自动压缩所需的压力预算；手工设置更大的值会在有效调用时按该上限收敛并提示。
    - **Fusion**：从官方组合中选择 Lead 和 Sidekick。Lead 需要委派时，聊天显示交接卡片，并可打开 Sidekick 子会话查看工作过程；完成后 Lead 收到报告。交接需要 DSH 的本地 `spawn` 子代理后端，且副模型须在当前模型列表启用。
 4. **5 分钟提示词缓存保活（默认关闭）**
    - 可在「设置 → Devin Provider」开启或调整保活间隔（30–299 秒，默认 285 秒）和单次对话最大保活次数（1–50 次，默认 6 次）。
    - 每次有效缓存命中/写入后按周期发送 `max_tokens=1` 的 `continue` 续命请求，遇新请求、401/402/429、连续 2 次缓存未命中或达到最大次数自动停止。
+
+**运行边界：** 本插件调用 Devin 模型并将工具调用交还 DSH，不托管 Devin Desktop 的编辑器、远程 VM 或账号级支付开关。官方快速检索、差异审查、Tab、Browser/Design、原生 ACP、Cloud 等能力如何处理，以及哪些可能另收费，见[桌面能力评估](docs/desktop-capabilities.md)。
 
 ## 目录结构
 

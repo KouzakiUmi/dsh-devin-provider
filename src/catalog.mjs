@@ -25,6 +25,14 @@ const NO_IMAGES = new Set(snapshotData.noImages);
 export const SNAPSHOT_IMAGES = Object.fromEntries(
   snapshotData.families.flatMap(([, , , vs]) => vs.map(([id]) => [id, !NO_IMAGES.has(id)]))
 );
+// v1 could write the entire built-in catalog with source='remote' after an empty parse.
+// A source label alone is not evidence of this account's prices or routing privileges.
+export const CATALOG_VERSION = 2;
+const accountSource = (source) => source === 'remote' || source === 'cli';
+const record = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const validId = (v) => { try { assertModelId(v); return true; } catch { return false; } };
+const routerName = (id) => ['adaptive', 'fusion'].includes(id?.toLowerCase());
+const positiveInteger = (v) => Number.isSafeInteger(v) && v > 0 ? v : undefined;
 
 export const LEVEL_RANK = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const LEVELS = [
@@ -222,44 +230,44 @@ export function variantFor(families, model, effort, { fast = false } = {}) {
       return by[nearest(devinEffort || defaultLevel(f), ls)] || by[ls[0]];
     }
   }
-  if (families !== SNAPSHOT_FAMILIES && !families.some((f) => f.models?.some((m) => m.id === model))) {
-    return variantFor(SNAPSHOT_FAMILIES, model, effort, { fast });
-  }
+  // The offline profile already supplies SNAPSHOT_FAMILIES. Never use official
+  // aliases/variants to fill holes in a private or explicitly empty account catalog.
   return model;
 }
 
-function familyImages(f, images) {
-  let said;
-  for (const m of f.models ?? []) {
-    const v = images[m.id];
-    if (typeof v !== 'boolean') continue;
-    if (said !== undefined && said !== v) return undefined;
-    said = v;
-  }
-  return said;
+const unanimous = (values) => values.length && values.every((v) => v === values[0]) ? values[0] : undefined;
+const hasPositivePrice = (p) => [p?.input, p?.output, p?.cache?.read, p?.cache?.write].some((n) => n > 0);
+
+function pricingFlags(ids, free, prices, evidence) {
+  const flags = ids.map((id) => free.has(id) ? true : evidence.freeByUid?.[id]);
+  const conflicting = ids.map((id, i) => flags[i] === true && hasPositivePrice(prices.get(id)));
+  const conflict = conflicting.includes(true);
+  const clearFlags = flags.map((flag, i) => conflicting[i] ? undefined : flag);
+  const isFree = unanimous(clearFlags);
+  const known = ids.filter((id) => prices.has(id));
+  const first = prices.get(known[0]);
+  // Prices are canonical records; never project one quoted effort as *all* efforts' price.
+  const mixed = known.some((id) => JSON.stringify(prices.get(id)) !== JSON.stringify(first));
+  const complete = known.length === ids.length;
+  const source = unanimous(known.map((id) => evidence.pricingSources?.[id] ?? evidence.source));
+  return {
+    ...(typeof isFree === 'boolean' ? { free: isFree } : {}),
+    ...(clearFlags.includes(true) && isFree !== true ? { mixedFree: true } : {}),
+    ...(!conflict && !mixed && complete && first ? { cost: first } : {}),
+    ...(conflict ? { pricingConflict: true } : mixed ? { mixedCost: true } : {}),
+    ...(source ? { costSource: source } : {}),
+    pricingState: conflict ? 'unknown' : mixed ? 'mixed' : isFree === true ? 'reported' : !first ? 'unknown'
+      : complete && [first.input, first.output, first.cache?.read, first.cache?.write].every(Number.isFinite) ? 'reported' : 'partial'
+  };
 }
 
-export function listed(families, images = {}, free = new Set(), prices = new Map()) {
-  const priced = (ids) => {
-    const defined = ids.map((id) => prices.get(id)).filter(Boolean);
-    if (!defined.length || defined.some((p) => JSON.stringify(p) !== JSON.stringify(defined[0]))) return undefined;
-    return defined[0];
-  };
-  const freeFlags = (ids) => {
-    const any = ids.some((id) => free.has(id));
-    const every = ids.length > 0 && ids.every((id) => free.has(id));
-    return { free: every, ...(any && !every ? { mixedFree: true } : {}) };
-  };
-  const costFlags = (ids) => {
-    const defined = ids.map((id) => prices.get(id)).filter(Boolean);
-    if (defined.length > 1 && defined.some((p) => JSON.stringify(p) !== JSON.stringify(defined[0]))) return { mixedCost: true };
-    const cost = priced(ids);
-    return cost ? { cost } : {};
-  };
-  const own = (f, t) => {
-    const ids = Object.values(byLevel(f, t));
-    if (!t && f.models.length && !ids.includes(defaultModel(f).id)) ids.push(defaultModel(f).id);
-    return ids;
+export function listed(families, images = {}, free = new Set(), prices = new Map(), evidence = {}) {
+  const priceFor = (ids) => pricingFlags(ids, free, prices, evidence);
+  const imageFor = (ids) => {
+    const image = unanimous(ids.map((id) => images[id]));
+    if (typeof image !== 'boolean') return {};
+    const source = unanimous(ids.map((id) => evidence.imageSources?.[id] ?? evidence.source));
+    return { image, ...(source ? { imageSource: source } : {}) };
   };
   const fastMetaFor = (f) => {
     const directTier = FAST_TIERS.find((t) => Object.keys(byLevel(f, t)).length > 0) ?? '';
@@ -267,37 +275,34 @@ export function listed(families, images = {}, free = new Set(), prices = new Map
     const ft = directTier || sib?.tier || '';
     if (!ft) return {};
     const ids = directTier ? Object.values(byLevel(f, directTier)) : (sib?.family?.models ?? []).map((m) => m.id);
-    const cf = costFlags(ids);
+    const cf = priceFor(ids);
     return {
       fastTier: ft,
       fastLabel: fastLabelOf(ft, directTier ? f.models : sib.family.models),
       ...(cf.cost ? { fastCost: cf.cost } : {}),
-      ...(cf.mixedCost ? { fastMixedCost: true } : {})
+      ...(cf.mixedCost ? { fastMixedCost: true } : {}),
+      ...(cf.pricingConflict ? { fastPricingConflict: true } : {}),
+      ...(typeof cf.free === 'boolean' ? { fastFree: cf.free } : {}),
+      ...(cf.mixedFree ? { fastMixedFree: true } : {}),
+      ...(cf.costSource ? { fastCostSource: cf.costSource } : {}),
+      fastPricingState: cf.pricingState
     };
   };
   const out = [];
   const seen = new Set();
-  const add = ({ free: isFree, cost, mixedFree, mixedCost, fastTier, fastLabel, fastCost, fastMixedCost, legacy, ...m }) => {
-    if (seen.has(m.id)) return;
+  const add = (m) => {
+    if (seen.has(m.id) || routerName(m.id)) return;
     seen.add(m.id);
-    out.push({
-      ...m,
-      ...(isFree ? { free: true } : {}),
-      ...(mixedFree ? { mixedFree: true } : {}),
-      ...(cost ? { cost } : {}),
-      ...(mixedCost ? { mixedCost: true } : {}),
-      ...(fastTier ? { fastTier, fastLabel } : {}),
-      ...(fastCost ? { fastCost } : {}),
-      ...(fastMixedCost ? { fastMixedCost: true } : {}),
-      ...(legacy ? { legacy: true } : {})
-    });
+    out.push(m);
   };
   for (const f of families) {
     // 快速模式变体（-lightning / -fast / -priority）不在模型列表中单独展示，统一通过 ⚡ 快速模式开关触发。
-    if (baseUidForFastFamily(families, f)) continue;
+    if (!f.models.length || baseUidForFastFamily(families, f)) continue;
     const context = f.models.find((m) => m.context)?.context ?? 0;
     const output = f.models.find((m) => m.output)?.output ?? 0;
-    const image = familyImages(f, images);
+    const ids = [...new Set([defaultModel(f).id, ...Object.values(byLevel(f, ''))])];
+    const sibling = fastSiblingOf(families, f)?.family;
+    const imageIds = [...f.models.map((m) => m.id), ...(sibling?.models ?? []).map((m) => m.id)];
     const isLegacy = !isCurrentModelFamily(f.uid);
     add({
       id: f.uid,
@@ -305,10 +310,9 @@ export function listed(families, images = {}, free = new Set(), prices = new Map
       context,
       output,
       efforts: efforts(f, ''),
-      image,
       legacy: isLegacy,
-      ...freeFlags(own(f, '')),
-      ...costFlags(own(f, '')),
+      ...imageFor(imageIds),
+      ...priceFor(ids),
       ...fastMetaFor(f)
     });
     if (f.models.length === 1) continue;
@@ -320,9 +324,8 @@ export function listed(families, images = {}, free = new Set(), prices = new Map
         context: m.context || context,
         output: m.output || output,
         efforts: [],
-        image: images[m.id],
-        free: free.has(m.id),
-        cost: prices.get(m.id),
+        ...imageFor([m.id]),
+        ...priceFor([m.id]),
         legacy: isLegacy
       });
     }
@@ -332,80 +335,75 @@ export function listed(families, images = {}, free = new Set(), prices = new Map
 
 // ── Protobuf & CLI catalog parsing ──────────────────────────────────────────────
 
-export function parseModelConfigs(b) {
-  const out = {};
-  for (const f of fields(b)) {
-    if (f.num !== 1 || f.wire !== 2) continue;
-    let uid = '';
-    let images = false;
-    for (const g of fields(f.data)) {
-      if (g.num === 22 && g.wire === 2) uid = dec.decode(g.data);
-      else if (g.num === 5 && g.wire === 0) images = g.n !== 0;
-    }
-    if (uid) out[uid] = images;
+const priceDimensions = new Map([
+  ['input', 'input'], ['output', 'output'], ['cached input', 'read'], ['cache read', 'read'],
+  ['cache write', 'write'], ['cache creation', 'write']
+]);
+const nonnegative = (n) => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+const modelLabel = (value, fallback) => typeof value === 'string' && value.trim() ? value : fallback;
+
+function priceFrom(input, output, read, write) {
+  const price = {};
+  if (nonnegative(input)) price.input = input;
+  if (nonnegative(output)) price.output = output;
+  if (nonnegative(read) || nonnegative(write)) {
+    price.cache = { ...(nonnegative(read) ? { read } : {}), ...(nonnegative(write) ? { write } : {}) };
   }
-  return Object.keys(out).length ? out : null;
+  return Object.keys(price).length ? price : undefined;
 }
 
-const FREE_TIER = 4;
-
-export function parseFree(b) {
-  const out = new Set();
-  for (const f of fields(b)) {
-    if (f.num !== 1 || f.wire !== 2) continue;
-    let uid = '';
-    let tier = 0;
-    for (const g of fields(f.data)) {
-      if (g.num === 22 && g.wire === 2) uid = dec.decode(g.data);
-      else if (g.num === 24 && g.wire === 0) tier = g.n;
-    }
-    if (uid && tier === FREE_TIER) out.add(uid);
+function readPrice(bytes, p) {
+  let label = '';
+  let unit = '';
+  let value;
+  for (const h of fields(bytes)) {
+    if (h.num === 1 && h.wire === 2) label = dec.decode(h.data).trim().toLowerCase();
+    else if (h.num === 3 && h.wire === 2) unit = dec.decode(h.data);
+    else if (h.num === 2 && h.wire === 5) value = new DataView(h.data.buffer, h.data.byteOffset, 4).getFloat32(0, true);
   }
-  return out;
+  const dimension = priceDimensions.get(label);
+  if (dimension && unit === '1M tokens' && nonnegative(value)) p[dimension] = +value.toPrecision(7);
 }
 
-export function parsePrices(b) {
-  const out = new Map();
-  const words = { Input: 'input', 'Cached input': 'read', Output: 'output' };
-  for (const f of fields(b)) {
-    if (f.num !== 1 || f.wire !== 2) continue;
-    let uid = '';
-    const p = {};
-    for (const g of fields(f.data)) {
-      if (g.num === 22 && g.wire === 2) uid = dec.decode(g.data);
-      else if (g.num === 32 && g.wire === 2) {
-        let label = '';
-        let unit = '';
-        let v = NaN;
-        for (const h of fields(g.data)) {
-          if (h.num === 1 && h.wire === 2) label = dec.decode(h.data);
-          else if (h.num === 3 && h.wire === 2) unit = dec.decode(h.data);
-          else if (h.num === 2 && h.wire === 5) v = new DataView(h.data.buffer, h.data.byteOffset, 4).getFloat32(0, true);
-        }
-        if (words[label] && unit === '1M tokens' && Number.isFinite(v) && v >= 0) p[words[label]] = +v.toPrecision(6);
-      }
-    }
-    if (uid && (p.input > 0 || p.output > 0)) {
-      out.set(uid, { input: p.input ?? 0, output: p.output ?? 0, cache: { read: p.read ?? 0 } });
-    }
-  }
-  return out;
+// Only structured router families, or the exact router UID, identify Adaptive.
+// A family label or model name alone is not an entitlement. Multiple distinct
+// routers with no declared selector are ambiguous; do not silently pick one.
+function selectAdaptive(candidates) {
+  return new Set(candidates.map((c) => c.routerUid)).size === 1 ? candidates[0] : undefined;
 }
 
-export function parseConfigFamilies(b) {
+function adaptiveFrom(uid, name, context, output, image, source) {
+  return { routerUid: uid, name: name || 'Adaptive', source,
+    ...(positiveInteger(context) ? { context } : {}), ...(positiveInteger(output) ? { output } : {}),
+    ...(typeof image === 'boolean' ? { image } : {}) };
+}
+
+function parseRpcCatalog(b, official = true) {
   const fams = new Map();
-  for (const f of fields(b)) {
+  const images = {};
+  const freeByUid = {};
+  const prices = {};
+  const routes = new Set();
+  const candidates = [];
+  let sawFusion = false;
+  let sawAdaptive = false;
+  const top = fields(b);
+  if (b.length && !top.length) throw new Error('GetCliModelConfigs: 模型配置无法解析');
+  for (const f of top) {
     if (f.num !== 1 || f.wire !== 2) continue;
     let uid = '';
     let name = '';
-    let context = 0;
-    let output = 0;
+    let context, output, image, tier;
     let fam = '';
     let famLabel = '';
+    const p = {};
     for (const g of fields(f.data)) {
       if (g.num === 22 && g.wire === 2) uid = dec.decode(g.data);
       else if (g.num === 1 && g.wire === 2) name = dec.decode(g.data);
+      else if (g.num === 5 && g.wire === 0) image = g.n !== 0;
       else if (g.num === 18 && g.wire === 0) context = g.n;
+      else if (g.num === 24 && g.wire === 0) tier = g.n;
+      else if (g.num === 32 && g.wire === 2) readPrice(g.data, p);
       else if (g.num === 23 && g.wire === 2) {
         for (const h of fields(g.data)) {
           if (h.num === 13 && h.wire === 0) output = h.n;
@@ -415,156 +413,125 @@ export function parseConfigFamilies(b) {
         for (const h of fields(g.data)) if (h.num === 1 && h.wire === 2) famLabel = dec.decode(h.data);
       }
     }
-    if (!uid) continue;
-    const id = fam || famLabel || name || uid;
-    const low = id.toLowerCase();
-    if (low === 'adaptive' || low === 'fusion' || parseFusionRoute(uid)) continue;
+    // Prefer structured family metadata, not marketing names. When the family
+    // UID is absent, field 30 is the family label (unlike field 1: model name).
+    const family = (fam || famLabel).toLowerCase();
+    const adaptive = family === 'adaptive' || (!family && uid.toLowerCase() === 'adaptive');
+    const fusion = family === 'fusion' || Boolean(parseFusionRoute(uid));
+    sawAdaptive ||= adaptive;
+    sawFusion ||= fusion;
+    if (!validId(uid)) continue;
+    if (typeof image === 'boolean') images[uid] = image;
+    if ([1, 2, 3, 4].includes(tier)) freeByUid[uid] = tier === 4;
+    const price = priceFrom(p.input, p.output, p.read, p.write);
+    if (price) prices[uid] = price;
+    if (adaptive) {
+      candidates.push(adaptiveFrom(uid, name || famLabel, context, output, image, 'remote'));
+      continue;
+    }
+    if (fusion) {
+      if (parseFusionRoute(uid)) routes.add(uid);
+      continue;
+    }
+    const id = fam || famLabel || uid;
+    if (!validId(id) || routerName(id) || routerName(uid)) continue;
     let e = fams.get(id);
     if (!e) {
-      const known = snapshotData.families.find(([u]) => u === id);
+      const known = official && snapshotData.families.find(([u]) => u === id);
       fams.set(id, (e = { uid: id, label: famLabel || name || id, aliases: known ? known[2] : [], models: [] }));
     }
-    e.models.push({ id: uid, name: name || uid, context, output });
+    e.models.push({ id: uid, name: name || uid, context: positiveInteger(context) ?? 0, output: positiveInteger(output) ?? 0 });
   }
-  return [...fams.values()];
+  const router = selectAdaptive(candidates);
+  return { catalogVersion: CATALOG_VERSION, families: [...fams.values()], images, freeByUid, prices,
+    freeIds: Object.keys(freeByUid).filter((id) => freeByUid[id] && !hasPositivePrice(prices[id])),
+    ...(sawFusion ? { fusionRoutes: [...routes] } : {}),
+    ...(router ? { adaptive: router } : sawAdaptive && !candidates.length ? { adaptive: null } : {}) };
 }
 
-export function parseFamilies(text) {
-  let list;
-  try {
-    list = JSON.parse(text);
-  } catch {
-    return [];
-  }
-  const out = [];
-  for (const f of list?.families ?? []) {
-    if (!f?.family_uid) continue;
-    const low = String(f.family_uid).toLowerCase();
-    if (low === 'adaptive' || low === 'fusion') continue;
-    out.push({
-      uid: f.family_uid,
-      label: f.family_label || f.family_uid,
-      aliases: f.aliases ?? [],
-      models: (f.variants ?? [])
-        .filter((v) => v?.model_uid)
-        .map((v) => ({
-          id: v.model_uid,
-          name: v.label || v.model_uid,
-          context: v.max_context_tokens || 0,
-          output: v.max_output_tokens || 0
-        }))
-    });
-  }
-  return out;
-}
-
-export function parseFusionRoutesFromConfig(b) {
-  const routes = new Set();
-  for (const f of fields(b)) {
-    if (f.num !== 1 || f.wire !== 2) continue;
-    for (const g of fields(f.data)) {
-      if (g.num !== 22 || g.wire !== 2) continue;
-      const uid = dec.decode(g.data);
-      if (parseFusionRoute(uid)) routes.add(uid);
-    }
-  }
-  return [...routes];
-}
+export const parseModelConfigs = (b) => parseRpcCatalog(b).images;
+export const parseFree = (b) => new Set(parseRpcCatalog(b).freeIds);
+export const parsePrices = (b) => new Map(Object.entries(parseRpcCatalog(b).prices));
+export const parseConfigFamilies = (b) => parseRpcCatalog(b).families;
+export const parseFusionRoutesFromConfig = (b) => parseRpcCatalog(b).fusionRoutes ?? [];
 
 export function parseCostSummary(text) {
   if (typeof text !== 'string' || !text.trim()) return null;
-  const pick = (re) => {
-    const m = re.exec(text);
-    return m ? Number(m[1]) : 0;
-  };
-  const input = pick(/\$([\d.]+)\s*\/\s*1M\s*Input/i);
-  const read = pick(/\$([\d.]+)\s*\/\s*1M\s*Cached\s*input/i);
-  const output = pick(/\$([\d.]+)\s*\/\s*1M\s*Output/i);
-  return input > 0 || output > 0 ? { input, output, cache: { read } } : null;
+  const p = {};
+  for (const m of text.matchAll(/(?:^|[\s·;,])\$(\d+(?:\.\d+)?)\s*\/\s*1M\s+(cached input|cache read|cache write|cache creation|input|output)\b/gi)) {
+    p[priceDimensions.get(m[2].toLowerCase())] = Number(m[1]);
+  }
+  return priceFrom(p.input, p.output, p.read, p.write) ?? null;
 }
 
 export function parseCliCatalog(text) {
   let list;
-  try {
-    list = JSON.parse(text);
-  } catch {
-    return { families: [], freeIds: [], prices: {}, fusionRoutes: [] };
-  }
+  try { list = JSON.parse(text); } catch {}
+  // No version marker on malformed/unrecognized output. A valid empty families
+  // array is distinct and must not fall back to a previously broader catalog.
+  if (!Array.isArray(list?.families)) return { families: [] };
   const families = [];
-  const freeIds = [];
+  const images = {};
+  const freeByUid = {};
   const prices = {};
-  const fusionRoutes = [];
-  const seenFusion = new Set();
-  for (const f of list?.families ?? []) {
-    if (!f?.family_uid) continue;
-    const low = String(f.family_uid).toLowerCase();
-    if (low === 'fusion') {
-      for (const v of Array.isArray(f.variants) ? f.variants : []) {
-        const uid = v?.model_uid;
-        if (parseFusionRoute(uid) && !seenFusion.has(uid)) {
-          seenFusion.add(uid);
-          fusionRoutes.push(uid);
-        }
-      }
-      continue;
-    }
-    if (low === 'adaptive') continue;
+  const fusionRoutes = new Set();
+  const candidates = [];
+  for (const f of list.families) {
+    if (!validId(f?.family_uid) || !Array.isArray(f.variants)) return { families: [] };
+    const family = f.family_uid.toLowerCase();
     const models = [];
-    for (const v of f.variants ?? []) {
-      if (!v?.model_uid) continue;
-      if (v.cost_tier === 'Free') freeIds.push(v.model_uid);
+    for (const v of f.variants) {
+      const uid = v?.model_uid;
+      if (!validId(uid)) continue;
+      const name = modelLabel(v.label, uid);
+      const tier = typeof v.cost_tier === 'string' ? v.cost_tier.trim().toLowerCase() : '';
+      if (tier === 'free') freeByUid[uid] = true;
+      else if (['low cost', 'med cost', 'medium cost', 'high cost'].includes(tier)) freeByUid[uid] = false;
       const cost = parseCostSummary(v.cost_summary);
-      if (cost) prices[v.model_uid] = cost;
-      models.push({
-        id: v.model_uid,
-        name: v.label || v.model_uid,
-        context: v.max_context_tokens || 0,
-        output: v.max_output_tokens || 0
-      });
+      if (cost) prices[uid] = cost;
+      // Most CLI releases do not expose an image flag. Never borrow a lead's
+      // or a same-named public model's capability for a router/private model.
+      if (typeof v.supports_images === 'boolean') images[uid] = v.supports_images;
+      const context = positiveInteger(v.max_context_tokens);
+      const output = positiveInteger(v.max_output_tokens);
+      if (family === 'adaptive') candidates.push(adaptiveFrom(uid, modelLabel(v.label, modelLabel(f.family_label, 'Adaptive')), context, output, images[uid], 'cli'));
+      else if (family === 'fusion') { if (parseFusionRoute(uid)) fusionRoutes.add(uid); }
+      else if (!routerName(uid) && !parseFusionRoute(uid)) models.push({ id: uid, name, context: context ?? 0, output: output ?? 0 });
     }
-    families.push({
+    if (models.length) families.push({
       uid: f.family_uid,
-      label: f.family_label || f.family_uid,
-      aliases: f.aliases ?? [],
+      label: modelLabel(f.family_label, f.family_uid),
+      aliases: Array.isArray(f.aliases) ? f.aliases.filter(validId) : [],
       models
     });
   }
-  return { families, freeIds, prices, fusionRoutes };
+  const router = selectAdaptive(candidates);
+  return { catalogVersion: CATALOG_VERSION, families, images, freeByUid, prices,
+    freeIds: Object.keys(freeByUid).filter((id) => freeByUid[id] && !hasPositivePrice(prices[id])),
+    ...(router ? { adaptive: router } : !candidates.length ? { adaptive: null } : {}), fusionRoutes: [...fusionRoutes] };
 }
 
-export function parseFusionRoutesFromFamilies(text) {
-  return parseCliCatalog(text).fusionRoutes;
-}
+export const parseFamilies = (text) => parseCliCatalog(text).families;
+export const parseFusionRoutesFromFamilies = (text) => parseCliCatalog(text).fusionRoutes ?? [];
 
 export async function fetchCliModelConfigs(key, server, fetchImpl = fetch, signal) {
   const res = await fetchImpl(server + MODEL_CONFIGS_RPC, {
-    method: 'POST',
+    method: 'POST', redirect: 'error',
     headers: { 'Content-Type': 'application/proto', 'Connect-Protocol-Version': '1' },
     body: new PB().bytes(1, metadata(key)).done(),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000)
   });
   if (!res.ok) throw new Error(`GetCliModelConfigs: HTTP ${res.status}`);
-  const b = new Uint8Array(await res.arrayBuffer());
-  const images = parseModelConfigs(b);
-  if (!images) throw new Error('GetCliModelConfigs: 未返回模型配置');
-  const families = parseConfigFamilies(b);
-  const free = [...parseFree(b)];
-  const prices = Object.fromEntries(parsePrices(b));
-  const fusionRoutes = parseFusionRoutesFromConfig(b);
+  const catalogServer = server.replace(/\/+$/, '');
+  const catalog = parseRpcCatalog(new Uint8Array(await res.arrayBuffer()), catalogServer === DEFAULT_SERVER);
   return {
-    families: families.length ? families : SNAPSHOT_FAMILIES,
-    images,
-    freeIds: free,
-    prices,
-    ...(fusionRoutes.length ? { fusionRoutes } : {}),
-    source: 'remote',
+    ...catalog, catalogServer, source: 'remote',
+    ...(catalog.fusionRoutes ? { fusionRoutesVersion: CLI_VERSION, fusionServer: catalogServer, fusionSource: 'remote' } : {}),
     updatedAt: new Date().toISOString()
   };
 }
 
 // ── Per-model defaults, overrides & Core projection ─────────────────────────────
-
-const positiveInteger = (value) => (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined);
 
 // DSH 的 compaction-basic 在 contextWindow - maxTokens - headroomTokens（默认 65536）<= 0 时
 // 判定目标模型没有压力预算，自动压缩和模型切换会直接失败。Devin 目录里 1M 上下文的
@@ -634,65 +601,123 @@ export function effectiveModel(defaults, settings = {}) {
 }
 
 function validateCatalogFamilies(families) {
-  if (!Array.isArray(families) || !families.length || families.length > 1000) {
+  if (!Array.isArray(families) || families.length > 1000) {
     throw new Error('本地模型缓存格式错误');
   }
   for (const f of families) {
-    if (!f || typeof f !== 'object' || typeof f.uid !== 'string' || !Array.isArray(f.models)) {
+    if (!record(f) || !Array.isArray(f.models) || f.models.some((m) => !validId(m?.id))) {
       throw new Error('本地模型缓存格式错误');
     }
     assertModelId(f.uid);
   }
-  return families;
+  // Router capabilities live in their own authenticated catalog records. An
+  // old/manually written family named Adaptive must not become an ordinary model.
+  return families.filter((f) => !routerName(f.uid) && !parseFusionRoute(f.uid) && f.models.length);
+}
+
+const serverOf = (state, owner) => (owner?.boundServer || process.env.WINDSURF_API_SERVER_URL?.trim()
+  || owner?.server || state?.settings?.serverUrl || DEFAULT_SERVER).replace(/\/+$/, '');
+
+function emptyStatus(source, server) {
+  return { source, server, families: [], images: {}, freeIds: [], freeByUid: {}, prices: new Map(),
+    pricingByUid: {}, fusionRoutes: [], fusionSource: 'unknown', adaptiveState: 'unknown' };
+}
+
+function uncachedStatus(server, owner) {
+  if (server !== DEFAULT_SERVER || !owner || owner.needsCatalogRefresh || owner.cliArchived) return emptyStatus('unknown', server);
+  const status = emptyStatus('local-snapshot', server);
+  // Snapshot prices are offline estimates, never account free-tier assertions.
+  return { ...status, families: SNAPSHOT_FAMILIES, images: SNAPSHOT_IMAGES, prices: new Map(Object.entries(SNAPSHOT_PRICES)),
+    pricingByUid: Object.fromEntries(Object.entries(SNAPSHOT_PRICES).map(([uid, p]) => [uid, { ...p, source: status.source }])) };
+}
+
+function cachedAdaptive(raw, source) {
+  if (!validId(raw?.routerUid) || parseFusionRoute(raw.routerUid) || raw.routerUid.toLowerCase() === 'fusion') return undefined;
+  return { ...adaptiveFrom(raw.routerUid, typeof raw.name === 'string' ? raw.name : '', raw.context, raw.output,
+    raw.image, accountSource(raw.source) ? raw.source : source), ...(raw.cached === true ? { cached: true } : {}) };
 }
 
 export function catalogStatus(state, accountId) {
-  const cached = accountId ? state?.catalogs?.[accountId] : undefined;
-  if (cached === undefined || cached === null) {
-    return {
-      families: SNAPSHOT_FAMILIES,
-      images: SNAPSHOT_IMAGES,
-      freeIds: SNAPSHOT_FREE,
-      prices: new Map(Object.entries(SNAPSHOT_PRICES)),
-      fusionRoutes: [],
-      source: 'local-snapshot'
-    };
+  const owner = state?.accounts?.find((a) => a.id === accountId);
+  const server = serverOf(state, owner);
+  if (owner?.cliArchived) return emptyStatus('unknown', server);
+  const cached = owner ? state?.catalogs?.[accountId] : undefined;
+  if (!cached || (cached.catalogServer && cached.catalogServer !== server)
+    || (cached.catalogBindingId && cached.catalogBindingId !== owner?.bindingId)
+    || (owner?.bindingId && cached.catalogVersion === CATALOG_VERSION && cached.catalogBindingId !== owner.bindingId)) {
+    return uncachedStatus(server, owner);
   }
+  // An unbound legacy cache may have come from the public server. Do not pass
+  // its routes/prices to a private endpoint. Per-account settings remain intact.
+  if (server !== DEFAULT_SERVER && !cached.catalogServer && cached.fusionServer !== server) return emptyStatus('unknown', server);
   try {
     const families = validateCatalogFamilies(cached.families);
-    const images = cached.images && typeof cached.images === 'object' ? { ...SNAPSHOT_IMAGES, ...cached.images } : SNAPSHOT_IMAGES;
-    const rawPrices = cached.prices && typeof cached.prices === 'object' ? cached.prices : {};
-    const hasCustomCatalogData = (Array.isArray(cached.freeIds) && cached.freeIds.length > 0) || Object.keys(rawPrices).length > 0;
-    const freeIds = hasCustomCatalogData ? (Array.isArray(cached.freeIds) ? cached.freeIds : []) : SNAPSHOT_FREE;
-    const prices = new Map(Object.entries({ ...SNAPSHOT_PRICES, ...rawPrices }));
-    const fusionRoutes = cached.fusionRoutesVersion === CLI_VERSION && Array.isArray(cached.fusionRoutes)
-      ? cached.fusionRoutes.filter(parseFusionRoute) : [];
+    const current = cached.catalogVersion === CATALOG_VERSION && cached.catalogServer === server && accountSource(cached.source)
+      && (!cached.catalogCliVersion || cached.catalogCliVersion === CLI_VERSION);
+    const source = current ? cached.source : 'legacy-cache';
+    const reportedAdaptive = current ? cachedAdaptive(cached.adaptive, source) : undefined;
+    // AssignModel has been verified for this exact router, not arbitrary custom
+    // protocol names. Retain extracted metadata, but don't publish an unusable route.
+    const adaptive = reportedAdaptive?.routerUid === 'adaptive' ? reportedAdaptive : undefined;
+    const routesBound = Array.isArray(cached.fusionRoutes) && cached.fusionRoutesVersion === CLI_VERSION
+      && cached.fusionServer === server;
+    const fusionRoutes = routesBound ? cached.fusionRoutes.filter(parseFusionRoute) : [];
+    const fusionReported = routesBound && (current || fusionRoutes.length > 0);
+    const fusionSource = fusionReported ? (current && accountSource(cached.fusionSource) ? cached.fusionSource : source) : 'unknown';
+    const ids = new Set(families.flatMap((f) => f.models.map((m) => m.id)).concat(fusionRoutes));
+    if (adaptive) ids.add(adaptive.routerUid);
+    const freeSet = new Set(current && Array.isArray(cached.freeIds) ? cached.freeIds : []);
+    const images = {}, imageSources = {}, freeByUid = {}, pricingByUid = {}, pricingSources = {};
+    const prices = new Map();
+    const perSource = (s) => current && accountSource(s) ? s : source;
+    const observed = (v) => current || v > 0 ? v : undefined;
+    for (const id of ids) {
+      const rawImage = cached.images?.[id] ?? (adaptive?.routerUid === id ? adaptive.image : undefined);
+      // Older RPC parsers turned omitted image flags into false. Don't assert
+      // that false was actually reported; a positive flag is useful with its source.
+      if (typeof rawImage === 'boolean' && (current || rawImage)) {
+        images[id] = rawImage;
+        imageSources[id] = perSource(cached.imageSources?.[id] ?? (adaptive?.routerUid === id ? adaptive.source : undefined));
+      }
+      const flag = cached.freeByUid?.[id];
+      const free = current ? (typeof flag === 'boolean' ? flag : freeSet.has(id) ? true : undefined) : undefined;
+      if (typeof free === 'boolean') freeByUid[id] = free;
+      const p = cached.prices?.[id];
+      // Older parsers filled missing dimensions with 0; those zeroes cannot be
+      // distinguished from observed zeroes until this account is refreshed.
+      const price = priceFrom(observed(p?.input), observed(p?.output), observed(p?.cache?.read), observed(p?.cache?.write));
+      if (price) prices.set(id, price);
+      if (!price && free === undefined) continue;
+      const ps = perSource(cached.pricingSources?.[id] ?? (adaptive?.routerUid === id ? adaptive.source : undefined));
+      pricingSources[id] = ps;
+      pricingByUid[id] = { ...price, ...(typeof free === 'boolean' ? { free } : {}), source: ps };
+    }
     return {
-      families,
-      images,
-      freeIds,
-      prices,
-      fusionRoutes,
-      source: cached.source ?? 'remote',
+      families, images, imageSources, prices, source, server, pricingByUid, pricingSources, freeByUid,
+      // A contradictory 'Free' flag and a positive quote must not exempt this
+      // UID from quota accounting. Keep both inputs in pricingByUid for diagnosis.
+      freeIds: Object.keys(freeByUid).filter((id) => freeByUid[id] && !hasPositivePrice(prices.get(id))),
+      adaptiveState: adaptive ? 'listed' : reportedAdaptive ? 'unsupported' : current && cached.adaptive === null ? 'unavailable' : 'unknown',
+      ...(adaptive ? { adaptive } : {}), fusionRoutes, fusionSource, fusionReported,
+      ...(cached.fusionRoutesCached === true && fusionReported ? { fusionCached: true } : {}),
+      ...(fusionReported && cached.fusionRoutesUpdatedAt ? { fusionUpdatedAt: cached.fusionRoutesUpdatedAt } : {}),
       ...(cached.updatedAt ? { updatedAt: cached.updatedAt } : {})
     };
   } catch {
-    return {
-      families: [],
-      images: SNAPSHOT_IMAGES,
-      freeIds: [],
-      prices: new Map(),
-      fusionRoutes: [],
-      source: 'invalid-cache',
-      broken: true
-    };
+    return { ...emptyStatus('invalid-cache', server), broken: true };
   }
 }
 
-export function getModelRows(state, accountId) {
-  const status = catalogStatus(state, accountId);
+export function getModelRows(state, accountId, status = catalogStatus(state, accountId)) {
   if (status.broken) return [];
-  const entries = listed(status.families, status.images, new Set(status.freeIds), status.prices);
+  const free = new Set(status.freeIds);
+  const entries = listed(status.families, status.images, free, status.prices, status);
+  if (status.adaptive) {
+    const { routerUid, name, context, output, source, cached } = status.adaptive;
+    entries.push({ id: 'adaptive', type: 'adaptive', routerUid, name, context, output, source,
+      ...(cached ? { cached: true } : {}), image: status.images[routerUid], imageSource: status.imageSources[routerUid],
+      ...pricingFlags([routerUid], free, status.prices, status) });
+  }
   const bucket = accountId && state?.modelSettings?.[accountId] && typeof state.modelSettings[accountId] === 'object'
     ? state.modelSettings[accountId]
     : {};
@@ -702,26 +727,34 @@ export function getModelRows(state, accountId) {
     const defaults = modelDefaults(entry);
     const effective = effectiveModel(defaults, settings);
     const warnings = [];
-    if (settings.imageInput === true && defaults.imageInput === false) {
+    if (entry.type === 'adaptive') {
+      // Its backend and effort are assigned per turn. Local overrides cannot
+      // create reasoning choices or image capability the router did not report.
+      effective.reasoningEfforts = false;
+      effective.defaultReasoning = null;
+      if (!defaults.imageInput && effective.imageInput) {
+        effective.imageInput = false;
+        warnings.push('Adaptive 路由未声明图片输入；已忽略手工开启设置。');
+      }
+      if (settings.reasoningEfforts || typeof settings.defaultReasoning === 'string') {
+        warnings.push('Adaptive 由服务端按轮选择模型与思考能力，手工思考档位不生效。');
+      }
+    } else if (settings.imageInput === true && defaults.imageInput === false) {
       warnings.push('已强制开启图片输入：目录未声明该模型支持图片，请确认服务端能力。');
     }
-    if (typeof settings.defaultReasoning === 'string' && settings.defaultReasoning !== effective.defaultReasoning) {
+    if (entry.type !== 'adaptive' && typeof settings.defaultReasoning === 'string' && settings.defaultReasoning !== effective.defaultReasoning) {
       warnings.push(`已保存的默认思考档位 ${settings.defaultReasoning} 不在当前目录中；暂不强制该档位，请重新选择。`);
     }
     const completionBudget = completionBudgetTokens(effective.contextWindow);
     if (settings.maxTokens !== undefined && completionBudget !== undefined && settings.maxTokens > completionBudget) {
       warnings.push(`已保存的最大输出 ${settings.maxTokens} 超过为自动压缩预留空间后的上限 ${completionBudget}：有效调用按上限收敛，原设置保留，请按需下调或恢复默认。`);
     }
+    const { context, output, efforts: _efforts, image, imageSource, ...row } = entry;
     return {
-      id: entry.id,
-      name: entry.name || entry.id,
-      free: entry.free === true,
-      ...(entry.mixedFree ? { mixedFree: true } : {}),
-      ...(entry.cost ? { cost: entry.cost } : {}),
-      ...(entry.mixedCost ? { mixedCost: true } : {}),
-      ...(entry.fastTier ? { fastTier: entry.fastTier, fastLabel: entry.fastLabel } : {}),
-      ...(entry.fastCost ? { fastCost: entry.fastCost } : {}),
-      ...(entry.fastMixedCost ? { fastMixedCost: true } : {}),
+      ...row, name: entry.name || entry.id, source: entry.source ?? status.source,
+      ...(typeof image === 'boolean' ? { imageInputSupported: image, imageSource } : {}),
+      ...(positiveInteger(context) ? { reportedContext: context } : {}),
+      ...(positiveInteger(output) ? { reportedOutput: output } : {}),
       legacy: entry.legacy === true,
       enabled: settings.enabled !== false,
       settings: structuredClone(settings),
@@ -735,11 +768,9 @@ export function getModelRows(state, accountId) {
   return rows;
 }
 
-// 官方快照只在默认服务可用；且必须在账号目录中找到搭配的两个标准变体。
-function fusionIndexOf(state, accountId, status = catalogStatus(state, accountId)) {
-  if (!accountId || status.broken) return fusionRouteIndex([], []);
-  const owner = state?.accounts?.find((a) => a.id === accountId);
-  const server = (process.env.WINDSURF_API_SERVER_URL?.trim() || owner?.server || state?.settings?.serverUrl || DEFAULT_SERVER).replace(/\/+$/, '');
+// A reported combo is separate evidence from its individual models. A public
+// snapshot can supply *candidate* combinations, never an account entitlement.
+export function fusionCatalogOf(state, accountId, status = catalogStatus(state, accountId)) {
   const latestOnly = state?.settings?.hideLegacyModels !== false;
   const families = latestOnly ? status.families.filter((f) => isCurrentModelFamily(f.uid)) : status.families;
   const ids = new Set(families.flatMap((f) => f.models.map((m) => m?.id)));
@@ -748,50 +779,65 @@ function fusionIndexOf(state, accountId, status = catalogStatus(state, accountId
     const untiered = ({ uid, tier }) => tier ? uid.slice(0, -(tier.length + 1)) : uid;
     return ids.has(untiered(lead)) && ids.has(untiered(sidekick));
   };
-  if (status.fusionRoutes.length && state.catalogs?.[accountId]?.fusionServer === server) {
-    return fusionRouteIndex(latestOnly ? status.fusionRoutes.filter(available) : status.fusionRoutes, families);
+  let routes = [], source = 'unknown', availability = 'unknown';
+  if (accountId && !status.broken && status.fusionReported) {
+    source = status.fusionSource;
+    availability = source === 'legacy-cache' ? 'unconfirmed' : status.fusionRoutes.length ? 'listed' : 'unavailable';
+    routes = latestOnly ? status.fusionRoutes.filter(available) : status.fusionRoutes;
+  } else if (accountId && !status.broken && status.server === DEFAULT_SERVER && ids.size) {
+    routes = SNAPSHOT_FUSION_ROUTES.filter(available);
+    if (routes.length) { source = 'local-snapshot'; availability = 'unconfirmed'; }
   }
-  if (server !== DEFAULT_SERVER) return fusionRouteIndex([], []);
-  return fusionRouteIndex(SNAPSHOT_FUSION_ROUTES.filter(available), families);
-}
-
-export function fusionCatalogOf(state, accountId) {
-  const index = fusionIndexOf(state, accountId);
+  const index = fusionRouteIndex(routes, families);
+  const selection = selectFusionRoute(index, state?.fusion?.[accountId]);
+  const origin = { source, state: availability,
+    ...(status.fusionCached ? { cached: true } : {}), ...(status.fusionUpdatedAt ? { updatedAt: status.fusionUpdatedAt } : {}) };
   return {
-    selection: selectFusionRoute(index, state?.fusion?.[accountId]),
+    ...origin, selection: selection ? { ...selection, ...origin } : null,
     options: { leads: index.leads, sidekicks: index.sidekicks }
   };
 }
 
-function fusionDescriptor(selection, families) {
-  const lead = families.flatMap((f) => f.models).find((m) => m?.id === selection.leadUid);
+function fusionDescriptor(selection, status) {
+  const lead = status.families.flatMap((f) => f.models).find((m) => m?.id === selection.leadUid);
   const contextWindow = positiveInteger(lead?.context) ?? 200000;
   const maxTokens = Math.min(
     contextWindow,
     positiveInteger(lead?.output) ?? 128000,
     completionBudgetTokens(contextWindow)
   );
+  // A single profile is shared by standard and session-fast calls. Enable
+  // images only when every selectable *combination UID* explicitly supports it.
+  const routes = [selection.routeUid, selection.fastRouteUid].filter(Boolean);
+  const image = selection.state === 'listed' && routes.every((id) => status.images[id] === true);
   return {
     id: FUSION_MODEL_ID,
-    name: 'Fusion',
+    name: selection.state === 'unconfirmed' ? 'Fusion（未确认）' : 'Fusion',
     api: isClaude(selection.leadUid) ? 'anthropic-messages' : 'openai-completions',
     contextWindow,
     maxTokens,
-    input: ['text'],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    input: image ? ['text', 'image'] : ['text'],
     // lead 的思考档位由 Fusion 配置（leadEffort）决定，不走 DSH 逐次档位选择。
     reasoningEfforts: false
   };
 }
 
-export function profileFor(state, fusionSelection) {
+function profileCost(row) {
+  if (row.free === true) return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const p = row.cost;
+  if (!p) return undefined;
+  return { ...(nonnegative(p.input) ? { input: p.input } : {}), ...(nonnegative(p.output) ? { output: p.output } : {}),
+    ...(nonnegative(p.cache?.read) ? { cacheRead: p.cache.read } : {}), ...(nonnegative(p.cache?.write) ? { cacheWrite: p.cache.write } : {}) };
+}
+
+export function profileFor(state, fusionSelection, resolvedCatalog) {
   if (state.enabled === false) return null;
   const accountId = state.activeAccountId;
   const owner = state.accounts?.find((a) => a.id === accountId);
   if (!owner) return null;
-  const status = catalogStatus(state, accountId);
+  const status = resolvedCatalog?.status ?? catalogStatus(state, accountId);
   if (status.broken) throw new Error('模型缓存损坏，请重新拉取模型');
-  const rows = getModelRows(state, accountId);
+  const rows = resolvedCatalog?.rows ?? getModelRows(state, accountId, status);
   const hideLegacy = state?.settings?.hideLegacyModels !== false;
   const models = rows
     .filter((row) => row.enabled && (!hideLegacy || !row.legacy))
@@ -802,20 +848,17 @@ export function profileFor(state, fusionSelection) {
       contextWindow: row.effective.contextWindow,
       maxTokens: row.effective.maxTokens,
       input: row.effective.imageInput ? ['text', 'image'] : ['text'],
-      cost: {
-        input: row.cost?.input ?? 0,
-        output: row.cost?.output ?? 0,
-        cacheRead: row.cost?.cache?.read ?? 0,
-        cacheWrite: 0
-      },
+      ...(row.cost || row.free === true ? { cost: profileCost(row) } : {}),
       ...(row.effective.reasoningEfforts ? { reasoningEfforts: row.effective.reasoningEfforts } : { reasoningEfforts: false })
     }));
-  const selection = fusionSelection === undefined ? fusionCatalogOf(state, accountId).selection : fusionSelection;
-  if (selection) models.push(fusionDescriptor(selection, status.families));
+  const selection = fusionSelection === undefined ? fusionCatalogOf(state, accountId, status).selection : fusionSelection;
+  if (selection) models.push(fusionDescriptor(selection, status));
   return {
     provider: ROUTE_ID,
     displayName: ROUTE_DISPLAY_NAME,
     families: status.families,
+    pricingByUid: status.pricingByUid,
+    ...(models.some((m) => m.id === 'adaptive') ? { adaptive: status.adaptive } : {}),
     models
   };
 }

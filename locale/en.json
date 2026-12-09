@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Devin Provider",
-    "description": "Connect Devin subscriptions (Browser PKCE, devin CLI sign-in, API key, or credential reference) in DeepSeek Harness. Open Settings → Devin Provider to manage accounts, inspect daily/weekly/ACU quotas with reset countdowns, sync model catalogs, tune per-model parameters, and configure 5-minute prompt cache keepalive."
+    "description": "Open Settings → Devin Provider to follow the current local CLI login with one card, or manage independent accounts with PKCE, API keys, or credential references. Sync account catalogs, tune models, choose Fusion combinations, and configure prompt cache keepalive. Reported subscription quota and the last local request estimate are shown separately. Catalog references do not guarantee access, and estimates are not bills."
   }
 }

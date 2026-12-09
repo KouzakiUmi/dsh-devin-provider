@@ -81,12 +81,6 @@ export function createDevinAdapter(deps, config) {
     if (!Array.isArray(modalities) || !modalities.length || modalities.some((v) => !['text', 'image'].includes(v))) {
       invalid();
     }
-    const cost = {};
-    for (const k of ['input', 'output', 'cacheRead', 'cacheWrite']) {
-      const v = entry.cost?.[k] ?? 0;
-      cost[k] = typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
-    }
-
     const effort = entry.reasoningEfforts;
     let reasoning = false;
     let thinkingLevelMap;
@@ -114,7 +108,9 @@ export function createDevinAdapter(deps, config) {
       contextWindow,
       maxTokens,
       input: [...modalities],
-      cost,
+      // pi's virtual model descriptor requires four finite rates. No family list
+      // price (including these placeholders) is authoritative for an actual call.
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       reasoning,
       compat: {
         supportsMidConvoSystemMessages: false
@@ -155,18 +151,21 @@ export function createDevinAdapter(deps, config) {
       return streamDevinChat({
         model,
         context,
-        options,
+        options: { ...options, sessionId },
         AssistantMessageEventStream,
         calculateCost,
-        resolveCredential: async () => {
-          const cred = await config.resolveCredential();
-          if (cred?.key && keyCapture) keyCapture.value = cred.key;
-          return cred;
-        },
+        resolveCredential: config.resolveCredential,
         families: input.families ?? [],
+        adaptive: input.adaptive,
+        pricingByUid: input.pricingByUid,
+        onRequestUsage: (record) => {
+          if (control) control.reportedUsage = record.tokens !== undefined;
+          return config.onRequestUsage?.(record);
+        },
         toolsEnabled: control?.toolsEnabled ?? modelCtrl?.toolsEnabled ?? true,
         requestedEffort: mappedEffort,
         keepaliveConfig: config.keepaliveConfig?.() ?? config.keepalive,
+        canKeepalive: () => !disposed && (config.canKeepalive?.() ?? true),
         fusionConfig: config.resolveFusion,
         sidekickRun: config.resolveSidekickRun?.(sessionId, model.id),
         fastMode: () => (typeof config.resolveFastMode === 'function' ? config.resolveFastMode(sessionId) : Boolean(config.fastMode)),
@@ -261,7 +260,7 @@ export function createDevinAdapter(deps, config) {
       own(provider, model);
       if (signal?.aborted) fail('Devin 请求已取消', 'ABORTED');
       const modelCtrl = controls.get(model);
-      const control = { reasoningEffort: undefined, sessionId: undefined, toolsEnabled: modelCtrl.toolsEnabled };
+      const control = { reasoningEffort: undefined, sessionId: undefined, toolsEnabled: modelCtrl.toolsEnabled, reportedUsage: false };
       const key = { value: undefined };
       const callDelegate = delegate(control, key);
       const prepared = await callDelegate.prepareCall(provider, model, signal);
@@ -289,6 +288,9 @@ export function createDevinAdapter(deps, config) {
             try {
               if (requestSignal.aborted) fail('Devin 请求已取消', 'ABORTED');
               for await (const chunk of prepared.stream({ ...options, signal: requestSignal })) {
+                // Pi requires numeric placeholders even on errors; Core permits no
+                // usage chunk. Only forward counts observed in a real Devin usage frame.
+                if (chunk.type === 'usage' && !control.reportedUsage) continue;
                 if (control.toolsEnabled === false && carriesToolCall(chunk)) {
                   fail('该模型已关闭工具调用，但服务端仍返回了工具调用', 'TOOL_CALL_DISABLED');
                 }

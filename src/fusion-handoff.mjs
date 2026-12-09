@@ -7,15 +7,26 @@ const backend = 'spawn';
 const toolName = 'devin_sidekick';
 const text = (value) => [{ type: 'text', text: value }];
 
+export function getSpawnReady(subagents) {
+  const caps = subagents?.getProvider?.(backend)?.capabilities;
+  return caps?.agentOptions === true && caps.depthLimit === true && typeof subagents.startActivation === 'function'
+    && typeof subagents.resolveMaxDepth === 'function' && subagents.resolveMaxDepth() !== 0;
+}
+
+function childModelOf(runtime) {
+  if (!runtime?.fusion?.sidekickUid || !runtime.profile) return undefined;
+  const family = runtime.profile.families.find(f => f.models.some(m => m?.id === runtime.fusion.sidekickUid));
+  return family && runtime.profile.models.find(m => m.id === family.uid);
+}
+
 export function registerFusionHandoff(ctx, { live, resolveCredential, runs, fetchImpl = fetch }) {
   const lifetime = new AbortController();
   const pending = new Set();
   const selectionOf = agent => agent?.model?.current?.() ?? agent?.options;
   const enabled = (agent, modelSelection) => {
-    if (lifetime.signal.aborted || modelSelection?.provider !== ROUTE_ID || modelSelection.model !== FUSION_MODEL_ID
-      || runs.has(agent.id) || !live(agent.id)?.fusion) return false;
-    const backendInfo = ctx.subagents.getProvider(backend);
-    return backendInfo?.capabilities.agentOptions === true && backendInfo.capabilities.depthLimit === true;
+    return !lifetime.signal.aborted && Boolean(agent?.id) && modelSelection?.provider === ROUTE_ID
+      && modelSelection.model === FUSION_MODEL_ID && !runs.has(agent.id) && getSpawnReady(ctx.subagents)
+      && Boolean(childModelOf(live(agent.id)));
   };
   const definition = {
     name: toolName,
@@ -36,7 +47,7 @@ export function registerFusionHandoff(ctx, { live, resolveCredential, runs, fetc
     async execute(args, exec) {
       const parent = exec.agent;
       const selection = selectionOf(parent);
-      if (!parent || !enabled(parent, selection)) throw new Error('当前会话未启用 Devin Fusion Sidekick');
+      if (!parent || !enabled(parent, selection)) throw new Error('当前会话不可交接：子代理已停用、副模型未启用或未选择 Fusion');
       const message = typeof args?.message === 'string' ? args.message.trim() : '';
       if (!message || message.length > 32000) throw new Error('Sidekick 简报须为 1 到 32000 个字符');
       if (pending.has(parent.id)) throw new Error('当前会话已有 Sidekick 在工作');
@@ -51,10 +62,8 @@ export function registerFusionHandoff(ctx, { live, resolveCredential, runs, fetc
       const expected = parseFusionRoute(routerUid)?.sidekick.uid;
       if (!expected) throw new Error('当前目录暂无可用的 Fusion Sidekick');
       const model = runtime.fusion.config.sidekick;
-      const family = runtime.profile.families.find((item) => item.models.some((m) => m?.id === runtime.fusion.sidekickUid));
-      if (!family) throw new Error(`当前模型目录缺少 Sidekick ${model}；请刷新模型目录`);
-      const childModel = runtime.profile.models.find((item) => item.id === family.uid);
-      if (!childModel) throw new Error(`请先在 Devin Provider 模型列表启用 ${family.label}`);
+      const childModel = childModelOf(runtime);
+      if (!childModel) throw new Error(`请先在 Devin Provider 模型列表启用 ${model}`);
 
       pending.add(parent.id);
       let activation;
@@ -69,7 +78,8 @@ export function registerFusionHandoff(ctx, { live, resolveCredential, runs, fetc
         signal.throwIfAborted();
         const current = live(parent.id);
         if (!current || current.generation !== runtime.generation) throw new Error('Devin 账号或模型目录已变更，请重试交接');
-        runs.set(childId, { ownerId: runtime.owner.id, providerServer: cred.server, model: childModel.id, modelUid: assignment.modelUid, cascadeId });
+        runs.set(childId, { ownerId: runtime.owner.id, bindingId: runtime.owner.bindingId, providerServer: cred.server,
+          model: childModel.id, modelUid: assignment.modelUid, cascadeId });
         activation = await ctx.subagents.startActivation({
           provider: backend, parent, childId, label: `Fusion Sidekick · ${runtime.fusion.sidekickName || model}`,
           prompt: text(`You are the Devin Fusion Sidekick. Complete the delegated brief and return a concise report for the Lead's review.\n\n${message}`),

@@ -125,6 +125,54 @@ function textOf(node) {
   return (node.children ?? []).map(textOf).join('');
 }
 
+// Exercise the shipped module-loader factory, using the same mini React/slot harness
+// as the source tests above. npm test builds this file before running this suite.
+function builtClientFixture(value, extra = {}) {
+  const mini = createMiniReact();
+  const entries = new Map();
+  const calls = [];
+  const cleanups = [];
+  let bundle;
+  const window = { __ModuleLoader__: { load: (x) => { bundle = x; } } };
+  eval(readSource('lib/client.js'));
+  assert.equal(bundle.id, 'dsh-devin-provider');
+  const mod = bundle.factory((id) => { assert.equal(id, 'react'); return mini.React; });
+  const ctx = {
+    effect: (fn) => { const dispose = fn(); if (typeof dispose === 'function') cleanups.push(dispose); },
+    get: (id) => id === 'locale' ? extra.locale : id === 'remote.devinProvider' ? {
+      invoke: async (req) => { calls.push(req); return { ok: true, value: await value(req) }; }
+    } : null,
+    remote: { $mount: async () => () => {} },
+    slots: {
+      inject: (_id, fn) => fn(),
+      register: (meta, comp) => { entries.set(meta.id, { meta, comp }); return () => {}; }
+    },
+    modelDirectories: { directoryFor: () => ({ store: { subscribe: () => () => {}, getSnapshot: () => ({ current: { provider: 'devin', model: extra.model || 'fusion' } }) } }) },
+    inject: (deps, fn) => { if (deps.includes('modelDirectories')) fn(ctx); }
+  };
+  mod.apply(ctx);
+  function render(id = 'devin-provider', sid) {
+    const entry = entries.get(id);
+    const props = entry.meta.inject(sid);
+    return mini.flush(() => mini.React.createElement(entry.comp, props));
+  }
+  return { calls, render, dispose() { mini.unmountAll(); for (const fn of cleanups.reverse()) fn(); } };
+}
+
+const within = (tree, pred) => {
+  const node = findAll(tree, pred)[0];
+  assert.ok(node, `missing element: ${pred}`);
+  return node;
+};
+const byButton = (tree, s) => within(tree, (n) => n.type === 'button' && textOf(n) === s);
+const rowOf = (tree, id) => within(tree, (n) => n.props.className === 'ddp-row' && findAll(n, (m) => m.props.className === 'ddp-model-id' && textOf(m) === id).length > 0);
+const freshFixture = () => ({
+  revision: 'r1', enabled: true, activeAccountId: 'main',
+  accounts: [{ id: 'main', label: 'Main', authMode: 'api-key', hasCredential: true }],
+  catalogs: [{ accountId: 'main', source: 'remote', models: [] }], quotas: {}, settings: {},
+  login: { state: 'idle' }
+});
+
 test('src/client.js mounts settings.section, renders quota/keepalive/models/accounts and invokes RPCs', async () => {
   const remote = readSource('src/remote.mjs').replace(/^export /gm, '');
   const client = readSource('src/client.js').replace(/^export /gm, '');
@@ -163,15 +211,17 @@ test('src/client.js mounts settings.section, renders quota/keepalive/models/acco
         accountId: 'a1',
         count: 2,
         enabledCount: 2,
-        source: 'local-snapshot',
+        source: 'remote',
         models: [
           {
             id: 'swe-2',
             name: 'SWE-2',
             free: true,
+            pricingState: 'reported',
             fastTier: 'lightning',
             fastLabel: 'Lightning',
             fastCost: { input: 1, output: 5, cache: { read: 0.1 } },
+            fastPricingState: 'partial',
             enabled: true,
             settings: {},
             defaults: { contextWindow: 262000, maxTokens: 128000, imageInput: true, toolsEnabled: true, reasoningEfforts: { medium: 'medium', high: 'high', max: 'max' }, defaultReasoning: null },
@@ -181,10 +231,12 @@ test('src/client.js mounts settings.section, renders quota/keepalive/models/acco
             id: 'claude-opus-5-5',
             name: 'Claude Opus 5.5',
             free: false,
-            cost: { input: 4, output: 20, cache: { read: 0.2 } },
+            cost: { input: 4, output: 20, cache: { read: 0.2, write: 1.5 } },
+            pricingState: 'reported',
             fastTier: 'fast',
             fastLabel: 'Fast',
-            fastCost: { input: 8, output: 40, cache: { read: 0.4 } },
+            fastCost: { input: 8, output: 40, cache: { read: 0.4, write: 3 } },
+            fastPricingState: 'reported',
             enabled: true,
             settings: {},
             defaults: { contextWindow: 1000000, maxTokens: 128000, imageInput: true, toolsEnabled: true, reasoningEfforts: { medium: 'medium', high: 'high' }, defaultReasoning: null },
@@ -206,7 +258,10 @@ test('src/client.js mounts settings.section, renders quota/keepalive/models/acco
             calls.push(req);
             if (req.op === 'read') return { ok: true, value: snapshot };
             if (req.op === 'readQuota') return { ok: true, value: refreshedQuota };
-            if (req.op === 'pullQuota') return { ok: true, value: refreshedQuota };
+            if (req.op === 'pullQuota') {
+              snapshot.quotas = { a1: refreshedQuota };
+              return { ok: true, value: refreshedQuota };
+            }
             if (req.op === 'saveSettings') {
               return { ok: true, value: { ...snapshot, revision: 'r2', settings: req.settings } };
             }
@@ -243,9 +298,9 @@ test('src/client.js mounts settings.section, renders quota/keepalive/models/acco
     // 模型名称下方直接展示标准/快速价格标签，不再渲染重复的「模型价格表」独立区块
     assert.equal(textOf(tree).includes('模型价格表'), false);
     assert.ok(textOf(tree).includes('标准免费'));
-    assert.ok(textOf(tree).includes('⚡ Lightning $1 / $0.1 / $5/1M'));
-    assert.ok(textOf(tree).includes('标准 $4 / $0.2 / $20/1M'));
-    assert.ok(textOf(tree).includes('⚡ Fast $8 / $0.4 / $40/1M'));
+    assert.ok(textOf(tree).includes('⚡ Lightning · 输入 $1 · 缓存读 $0.1 · 输出 $5 · 部分未报价'));
+    assert.ok(textOf(tree).includes('标准 · 输入 $4 · 缓存读 $0.2 · 缓存写 $1.5 · 输出 $20'));
+    assert.ok(textOf(tree).includes('⚡ Fast · 输入 $8 · 缓存读 $0.4 · 缓存写 $3 · 输出 $40'));
     assert.ok(textOf(tree).includes('按会话独立设置'));
 
     // 点击「刷新额度」触发解耦后的 pullQuota，且不泄露事件循环引用
@@ -396,6 +451,7 @@ test('FusionPillEntry shows lightning button only for fast-capable models and to
       fusion: { tier: 'fast', label: 'Fast', efforts: [] }
     },
     fusion: {
+      source: 'cli', state: 'listed', handoffAvailable: true,
       config: { lead: 'claude-opus-5-5', leadEffort: 'medium', sidekick: 'swe-2', sidekickEffort: 'medium' },
       options: {
         leads: [{
@@ -482,10 +538,10 @@ test('FusionPillEntry shows lightning button only for fast-capable models and to
     assert.equal(findAll(tree, (n) => n.type === 'button' && hasClass(n, 'ddp-fast-btn')).length, 0);
     assert.equal(findAll(tree, (n) => n.type === 'button' && hasClass(n, 'ddp-fusion-trigger')).length, 0);
 
-    // 3) Selecting fusion shows ⚡ button + Fusion bar, and opens popover without duplicate fast toggle
+    // fastModels.fusion alone is not evidence that the selected pair supports fast.
     currentModel = 'fusion';
     tree = await mini.flush(() => mini.React.createElement(pillEntry.comp, injected1));
-    assert.equal(findAll(tree, (n) => n.type === 'button' && hasClass(n, 'ddp-fast-btn')).length, 1);
+    assert.equal(findAll(tree, (n) => n.type === 'button' && hasClass(n, 'ddp-fast-btn')).length, 0);
     const pillTriggerActive = findAll(tree, (n) => n.type === 'button' && hasClass(n, 'ddp-fusion-trigger'))[0];
     assert.ok(pillTriggerActive);
     assert.equal(pillTriggerActive.props['data-active'], 'true');
@@ -511,7 +567,7 @@ test('FusionPillEntry shows lightning button only for fast-capable models and to
     tree = await mini.flush(() => mini.React.createElement(pillEntry.comp, injected1));
     const changed = findAll(tree, (n) => hasClass(n, 'ddp-fusion-popover'))[0];
     assert.deepEqual(findAll(changed, (n) => n.type === 'select').map(n => n.props.value), ['claude-opus-5-5', 'high', 'gpt-6-luna', 'high']);
-    assert.ok(textOf(changed).includes('支持 ⚡ Fast'));
+    assert.ok(textOf(changed).includes('目录列出 ⚡ Fast'));
 
     // 切离 fusion 模型时自动收起弹窗并隐藏选择条
     currentModel = 'swe-2';
@@ -523,7 +579,11 @@ test('FusionPillEntry shows lightning button only for fast-capable models and to
     tree = await mini.flush(() => mini.React.createElement(pillEntry.comp, injected1));
     findAll(tree, (n) => n.type === 'button' && hasClass(n, 'ddp-fusion-trigger'))[0].props.onClick();
     tree = await mini.flush(() => mini.React.createElement(pillEntry.comp, injected1));
-    const popoverAgain = findAll(tree, (n) => hasClass(n, 'ddp-fusion-popover'))[0];
+    let popoverAgain = findAll(tree, (n) => hasClass(n, 'ddp-fusion-popover'))[0];
+    assert.equal(findAll(popoverAgain, (n) => hasClass(n, 'ddp-pop-btn-primary'))[0].props.disabled, true);
+    findAll(popoverAgain, (n) => n.type === 'select')[1].props.onChange({ target: { value: 'high' } });
+    tree = await mini.flush(() => mini.React.createElement(pillEntry.comp, injected1));
+    popoverAgain = findAll(tree, (n) => hasClass(n, 'ddp-fusion-popover'))[0];
     const saveBtn = findAll(popoverAgain, (n) => n.type === 'button' && hasClass(n, 'ddp-pop-btn-primary'))[0];
     assert.ok(saveBtn);
     saveBtn.props.onClick();
@@ -543,4 +603,216 @@ test('CLIENT_STYLES keeps pill typography compact and popover right-aligned with
   assert.ok(src.includes('.ddp-fusion-popover{position:absolute;bottom:calc(100% + 6px);right:0;z-index:50;width:min(312px,calc(100vw - 24px))'));
   assert.equal(src.includes('font:12px/1.5 sans-serif'), false, '弹窗不应覆盖宿主字体族为 sans-serif');
   assert.equal(src.includes("position: 'fixed'"), false, '弹窗定位不应在未 portal 时强改 position: fixed 导致 Transform 祖先偏移裁切');
+});
+
+test('built settings distinguishes unknown, zero, conflicting and reference prices and router capabilities', async () => {
+  const snap = freshFixture();
+  const catalog = snap.catalogs[0];
+  const adaptive = { id: 'adaptive', type: 'adaptive', source: 'cli', cached: true, routerUid: 'adaptive',
+    pricingState: 'unknown', enabled: true, settings: { imageInput: true, reasoningEfforts: { low: 'low' } },
+    defaults: { contextWindow: 200000, maxTokens: 128000, imageInput: false }, effective: { contextWindow: 200000, maxTokens: 128000, imageInput: false } };
+  catalog.models = [adaptive,
+    { id: 'sparse', fastTier: 'fast', fastPricingState: 'unknown', pricingState: 'partial', cost: { cache: { write: 0 } } },
+    { id: 'zeros', pricingState: 'reported', cost: { input: 0, output: 0, cache: { read: 0, write: 0 } } },
+    { id: 'conflict', pricingState: 'unknown', pricingConflict: true, free: true, fastTier: 'fast', fastFree: true, fastPricingState: 'reported' },
+    { id: 'old', free: true, cost: { output: 3 } }
+  ];
+  snap.quotas.main = { accountId: 'main', state: 'ok', windows: [{ kind: '1d', label: '重置窗口', resetsAt: '2024-01-01T12:00:00Z' }, { kind: 'acu', label: 'ACU', detail: { limit: 5, unit: 'ACUs' } }] };
+  snap.lastAccountUsage = { model: 'adaptive', responseModel: 'assigned-model', pricingState: 'unknown', estimatedUsd: 0 };
+  const f = builtClientFixture(() => structuredClone(snap));
+  try {
+    let t = await f.render();
+    const quotas = within(t, (n) => n.props['aria-label'] === '订阅额度');
+    assert.match(textOf(quotas), /额度余量未报告/);
+    assert.match(textOf(quotas), /上限 5 ACUs/);
+    assert.doesNotMatch(textOf(quotas), /额度充足|账号可用|\d+%|undefined|NaN/);
+    assert.equal(findAll(quotas, (n) => n.props.className === 'ddp-quota-fill').length, 0);
+    const usage = within(t, (n) => n.type === 'section' && textOf(n).includes('本地费用估算'));
+    assert.match(textOf(usage), /当前账号最近一次有记录.*实际模型 assigned-model.*费用未知.*非账单、非累计/);
+    assert.doesNotMatch(textOf(usage), /\$/);
+    assert.match(textOf(rowOf(t, 'sparse')), /缓存写 \$0.*部分未报价.*⚡ fast · 价格未知/);
+    assert.doesNotMatch(textOf(rowOf(t, 'sparse')), /输入 \$0|缓存读 \$0/);
+    assert.doesNotMatch(textOf(rowOf(t, 'zeros')), /免费/);
+    assert.match(textOf(rowOf(t, 'conflict')), /免费标记与报价冲突，费用未知.*⚡ fast免费/);
+    assert.doesNotMatch(textOf(rowOf(t, 'conflict')), /标准免费|各档报价不一/);
+    assert.match(textOf(rowOf(t, 'old')), /旧版缓存（来源未核实）/);
+    assert.doesNotMatch(textOf(rowOf(t, 'old')), /标准免费/);
+    assert.match(textOf(rowOf(t, 'adaptive')), /上游动态路由.*此前的 Adaptive 记录.*不能套用底层模型标价.*图片能力未确认/);
+    assert.doesNotMatch(textOf(rowOf(t, 'adaptive')), /手动允许图片|目录标为纯文本|非当前代/);
+    byButton(rowOf(t, 'adaptive'), '参数').props.onClick();
+    t = await f.render();
+    assert.match(textOf(rowOf(t, 'adaptive')), /不能手动开启.*不提供手动档位或快速开关/);
+    assert.doesNotMatch(textOf(rowOf(t, 'adaptive')), /自定义 JSON 映射/);
+    byButton(rowOf(t, 'adaptive'), '保存参数').props.onClick();
+    t = await f.render();
+    assert.deepEqual(f.calls.find((r) => r.op === 'saveModelSettings').settings, {});
+    snap.lastAccountUsage = { model: 'sample', pricingState: 'free', estimatedUsd: 0 };
+    catalog.source = 'local-snapshot';
+    catalog.models = [{ id: 'sample', free: true, pricingState: 'unknown' }];
+    byButton(t, '刷新').props.onClick();
+    t = await f.render();
+    assert.match(textOf(t), /内置参考（非账号目录）.*尚未确认此账号的模型权限/);
+    assert.match(textOf(t), /估算 \$0/);
+    assert.doesNotMatch(textOf(rowOf(t, 'sample')), /免费/);
+    catalog.adaptiveState = 'unsupported';
+    byButton(t, '刷新').props.onClick();
+    t = await f.render();
+    assert.match(textOf(t), /列出了 Adaptive，但这个路由的协议尚未验证/);
+  } finally { f.dispose(); }
+});
+
+test('built account form rejects duplicate creates, distinguishes archived CLI and explains credential migration', async () => {
+  const snap = freshFixture();
+  snap.accounts[0].server = 'https://old.example.test';
+  snap.accounts[0].boundServer = 'https://old.example.test';
+  snap.accounts[0].loginServer = 'https://old.example.test';
+  snap.defaultLoginServer = 'https://new.example.test';
+  snap.accounts.push({ id: 'cli', authMode: 'cli', label: 'CLI', hasCredential: true, boundServer: 'https://cli.example.test' },
+    { id: 'old-cli', authMode: 'cli', cliArchived: true, hasCredential: false, label: 'retired' });
+  const f = builtClientFixture(() => structuredClone(snap));
+  try {
+    let t = await f.render();
+    const select = within(t, (n) => n.props['aria-label'] === '当前使用账号');
+    assert.equal(within(select, (n) => n.props.value === 'old-cli').props.disabled, true);
+    assert.match(textOf(t), /只用一张卡跟随本机 Devin CLI 当前登录/);
+    const archived = within(t, (n) => n.props.className === 'ddp-row' && textOf(n).includes('旧备注：retired'));
+    assert.equal(byButton(archived, '使用此账号').props.disabled, true);
+    assert.equal(byButton(archived, '编辑').props.disabled, false);
+    const account = within(t, (n) => n.props.className === 'ddp-row' && textOf(n).includes('ID: main'));
+    byButton(account, 'PKCE 登录').props.onClick();
+    t = await f.render();
+    assert.match(textOf(t), /不会新建账号卡.*用于本次登录的 API 地址：https:\/\/old.example.test/);
+    byButton(t, '取消').props.onClick();
+    t = await f.render();
+    byButton(t, '浏览器登录新账号').props.onClick();
+    t = await f.render();
+    assert.match(textOf(t), /用于本次登录的 API 地址：https:\/\/new.example.test/);
+    byButton(t, '取消').props.onClick();
+    t = await f.render();
+    byButton(t, '手动新增').props.onClick();
+    t = await f.render();
+    const input = (root, placeholder) => within(root, (n) => n.props.placeholder === placeholder);
+    input(t, '例如 work-devin').props.onChange({ target: { value: 'main' } });
+    t = await f.render();
+    byButton(t, '保存账号').props.onClick();
+    t = await f.render();
+    assert.match(textOf(t), /ID 已存在/);
+    assert.ok(!f.calls.some((r) => r.op === 'saveAccount'));
+    input(t, '例如 work-devin').props.onChange({ target: { value: 'new' } });
+    input(t, '例如 Devin 主号').props.onChange({ target: { value: 'New' } });
+    within(t, (n) => n.type === 'input' && n.props.type === 'password').props.onChange({ target: { value: 'synthetic-test-only' } });
+    t = await f.render();
+    byButton(t, '保存账号').props.onClick();
+    t = await f.render();
+    assert.deepEqual(f.calls.filter((r) => r.op === 'saveAccount').map((r) => [r.account.id, r.createOnly]), [['new', true]]);
+    byButton(within(t, (n) => n.props.className === 'ddp-row' && textOf(n).includes('ID: main')), '编辑').props.onClick();
+    t = await f.render();
+    input(t, '留空使用全局地址').props.onChange({ target: { value: 'https://new.example.test' } });
+    t = await f.render();
+    byButton(t, '保存账号').props.onClick();
+    t = await f.render();
+    assert.match(textOf(t), /原地址的凭据不会迁移/);
+    assert.equal(f.calls.filter((r) => r.op === 'saveAccount').length, 1);
+    within(t, (n) => n.props['aria-label'] === '全局 API 服务地址').props.onChange({ target: { value: 'https://new.example.test' } });
+    t = await f.render();
+    assert.match(textOf(t), /使用全局地址的凭据引用将在新地址发送同一引用的凭据/);
+    assert.ok(!f.calls.some((r) => r.op === 'saveSettings'));
+  } finally { f.dispose(); }
+});
+
+test('quota refresh uses one account snapshot across in-place CLI rotation and even after import failure', async () => {
+  let serial = 1;
+  const f = builtClientFixture((req) => {
+    if (req.op === 'pullQuota') {
+      serial = 2;
+      return { accountId: 'cli', state: 'ok', windows: [{ kind: '1d', remainingPercent: 97 }] };
+    }
+    if (req.op === 'importCli') { serial = 3; throw new Error('synthetic CLI unavailable'); }
+    const identity = serial === 1 ? 'Before' : 'After';
+    return { ...freshFixture(), activeAccountId: 'cli',
+      accounts: [{ id: 'cli', authMode: 'cli', identity: serial === 3 ? undefined : { email: identity }, hasCredential: serial !== 3 }],
+      quotas: { cli: { accountId: 'cli', state: 'ok', windows: serial === 3 ? [] : [{ kind: '1d', remainingPercent: serial === 1 ? 61 : 32 }] } },
+      ...(serial === 3 ? {} : { lastAccountUsage: { model: identity, pricingState: 'estimated', estimatedUsd: serial === 1 ? 0.33 : 0.021 } })
+    };
+  });
+  try {
+    let t = await f.render();
+    assert.match(textOf(t), /61%/);
+    byButton(t, '刷新额度').props.onClick();
+    t = await f.render();
+    assert.deepEqual(f.calls.map((r) => r.op), ['read', 'pullQuota', 'read']);
+    assert.match(textOf(t), /32%/);
+    assert.match(textOf(t), /After · 估算 \$0\.021/);
+    assert.doesNotMatch(textOf(t), /Before|61%|97%|\$0\.33/);
+    byButton(t, '同步本机 CLI 登录').props.onClick();
+    t = await f.render();
+    assert.deepEqual(f.calls.slice(-2).map((r) => r.op), ['importCli', 'read']);
+    assert.match(textOf(t), /synthetic CLI unavailable/);
+    assert.doesNotMatch(textOf(t), /After|32%|\$0\.021|本地费用估算/);
+  } finally { f.dispose(); }
+});
+
+test('PKCE submits the API destination the user saw, including after createOnly adds a new card', async () => {
+  const snap = freshFixture();
+  snap.accounts[0].loginServer = 'https://first.example.test';
+  snap.defaultLoginServer = 'https://first.example.test';
+  const f = builtClientFixture((req) => {
+    if (req.op === 'startLogin') return { state: 'idle' };
+    if (req.op === 'saveAccount') snap.defaultLoginServer = 'https://after-create.example.test';
+    return structuredClone(snap);
+  });
+  try {
+    let t = await f.render();
+    byButton(t, 'PKCE 登录').props.onClick();
+    t = await f.render();
+    snap.accounts[0].loginServer = 'https://changed.example.test';
+    byButton(t, '刷新').props.onClick();
+    t = await f.render();
+    assert.match(textOf(t), /用于本次登录的 API 地址：https:\/\/first.example.test/);
+    byButton(t, '确认生成登录链接').props.onClick();
+    t = await f.render();
+    byButton(t, '浏览器登录新账号').props.onClick();
+    t = await f.render();
+    byButton(t, '确认生成登录链接').props.onClick();
+    await f.render();
+    assert.deepEqual(f.calls.filter((r) => r.op === 'startLogin').map((r) => [r.accountId, r.expectedServer]), [
+      ['main', 'https://first.example.test'], ['devin-1', 'https://first.example.test']
+    ]);
+    assert.equal(f.calls.find((r) => r.op === 'saveAccount')?.createOnly, true);
+  } finally { f.dispose(); }
+});
+
+test('Fusion popover separates reference combinations, missing child and host handoff from current-session cost', async () => {
+  const snap = freshFixture();
+  const combo = { lead: 'planner', leadEffort: 'high', sidekick: 'helper', sidekickEffort: 'low' };
+  snap.fusion = { config: combo, state: 'unconfirmed', source: 'local-snapshot', handoffAvailable: false,
+    options: { leads: [{ id: 'planner', variants: [{ effort: 'high', sidekicks: [{ id: 'helper', efforts: ['low'], fastEfforts: ['low'] }] }] }],
+      sidekicks: [{ id: 'helper', unavailable: 'disabled' }] } };
+  snap.fastModels = { fusion: { label: 'Fast' } };
+  snap.lastAccountUsage = { model: 'other-session', pricingState: 'free', estimatedUsd: 0 };
+  const f = builtClientFixture((req) => ({ ...snap, ...(req.sessionId === 's1' ? { lastRequestUsage: { model: 'planner', pricingState: 'estimated', estimatedUsd: 0.000012 } } : {}) }));
+  const pill = (id) => f.render('devin-fusion', id);
+  try {
+    let t = await pill('s1');
+    const trigger = (tree) => within(tree, (n) => String(n.props.className).includes('ddp-fusion-trigger'));
+    assert.equal(trigger(t).props['data-active'], 'false');
+    assert.ok(!findAll(t, (n) => String(n.props.className).includes('ddp-fast-btn')).length);
+    trigger(t).props.onClick();
+    t = await pill('s1');
+    assert.match(textOf(t), /未经账号确认.*未启用.*本会话最近一次有记录的调用.*估算 \$0\.000012.*本地 Sidekick 交接不可用/);
+    assert.equal(within(t, (n) => n.type === 'option' && n.props.value === 'helper').props.disabled, true);
+    assert.equal(byButton(t, '保存搭配').props.disabled, true);
+    assert.doesNotMatch(textOf(t), /other-session|当前激活|支持 ⚡/);
+    t = await pill('s2');
+    trigger(t).props.onClick();
+    t = await pill('s2');
+    assert.doesNotMatch(textOf(t), /本会话最近一次|\$0|other-session/);
+    snap.fusion = { ...snap.fusion, state: 'listed', source: 'cli', cached: true, handoffAvailable: true,
+      options: { ...snap.fusion.options, sidekicks: [{ id: 'helper' }] } };
+    t = await pill('s3');
+    assert.ok(findAll(t, (n) => String(n.props.className).includes('ddp-fast-btn')).length);
+    trigger(t).props.onClick();
+    t = await pill('s3');
+    assert.match(textOf(t), /沿用此前的组合缓存.*目录列出 ⚡ Fast/);
+  } finally { f.dispose(); }
 });

@@ -4,6 +4,11 @@
 
 为 DeepSeek Harness 提供 Devin 订阅接入（`devin` 路由），参考本机 Magpie 已安装的 `@magpie-community/opencode-devin-auth` 协议与家族折叠实现，并参考 `dsh-volcengine-provider` 提供完整的 DSH 设置页与逐模型参数管理。
 
+### 0.1.9 维护约定（后续说明优先于旧版行为描述）
+- 账号凭据、服务、已确认目录与最近用量须归属同一绑定；切换绑定不复用旧结果。静态目录与上次成功缓存不代表这次已核验权益；缺价、无用量或无明显额度字段均不可补成“免费”或“充足”。
+- 官方 CLI 与 Desktop 3.16.16 内置的 Agent 均为 CLI 3000.16.16。Adaptive 须使用账号目录的路由 UID 经 `AssignModel` 获取实际 UID 和授权后再对话，不能按底层模型美元费率冒充 Adaptive 账单。本地估算和服务端订阅用量须分开。
+- 不复制 Desktop 的编辑器、云 VM、自动索引或支付切换。桌面功能分类与核验边界见 [桌面能力评估](docs/desktop-capabilities.md)。真实账号测试应由用户授权；仅用必要的合成输入，屏蔽账号名、凭据、授权 JWT、原始服务响应。CI 仍不得使用账号。
+
 ## 固定标识
 
 | 用途 | 固定名称 |
@@ -56,7 +61,7 @@
 - **交接**：`fusion-handoff.mjs` 注册仅向 Fusion Lead 开放的 `devin_sidekick`。用 DSH 本地 `spawn` 启动独立会话，遵循子代理深度与现有工具权限，阻塞等待报告交给 Lead；工具卡、子会话与报告由 DSH 展示。插件不模拟 CLI 的后台交接和历史子会话续跑；Sidekick 绑定只在本次交接期间存在。
 - **目录**：`fusion-routes.mjs` 以四元组索引标准 UID 和快速 UID，禁止合成未列出的路由；`catalog.mjs` 将其投影为 `fusion.{config,options,perAccount}` 的配置及选项。`profileFor` 仅在有合法组合时暴露 Fusion，描述符随标准 Lead 变体；适配器按已应用的账号和组合固化一代路由，会话快速开关仍实时读取。默认搭配 Opus 5.5 Medium + SWE-2.1 Medium。
 - **缓存**：`op:'models'` 优先 `GetCliModelConfigs`，再用 `devin models list` 补组合。新版缓存按协议版本及服务地址校验，暂时拉不到时复用同版本、同服务的上次结果。没有匹配缓存时，官方服务使用内置的 438 条组合（255 标准、183 快速）与账号目录交集；自定义服务使用自身组合。
-- **UI**：设置页与聊天药丸共用依赖式选择器；副模型及档位按当前主模型档位过滤，快速模式只对精确搭配显示。Lead 与 Sidekick 仍分别由 Devin 计费。
+- **UI**：设置页与聊天药丸共用依赖式选择器；副模型及档位按当前主模型档位过滤，快速模式只对精确搭配显示。两侧分别产生用量，实际结算取决于套餐、已关联订阅和变体；不要把目录估算当成账号账单。
 
 ### 读缓存中间层（解耦上游拉取与 Client 读取）
 - **读路径**：`op:'quota'` 即时返回缓存快照（附 `refreshing`/`stale`），绝不阻塞等上游；无缓存时返回 `state:'loading'` 占位。
@@ -84,5 +89,3 @@
 - **图片请求预算**：DSH `0.2.2-rc.5` 起硬上限 = `min(3 × floor(maxRequestImageBytes / (4 × requestImageBudgetCount)), profile.maxImageBytes ?? catalogBytes ?? 1048576)`。直接构造 pi profile 时 `requestImageMaxBytes` 不生效，需声明内部字段 `maxImageBytes`；0.1.7 同时声明总预算 32 MiB、20 份分摊与 `maxImageBytes: 1048576`，并由真实 Core 用例断言 `imageRequestTarget().maxImageBytes`。
 - **验证**：57 个测试在宿主 Electron 运行时（`ELECTRON_RUN_AS_NODE=1` + `DSH_INSTALL_DIR`）全部通过，含真实 Core 集成、`evaluatePluginCompatibility` 对 `0.2.3-alpha.2` 的判定、图片目标断言，以及生命周期用例（真实 `Context` + `LlmRuntime` 上启用 → 卸载 → 重新启用：断言 devin 路由注册/释放、后台定时器被回收）。CI 使用普通 Node，不执行 Core 相关用例（`hasDshRuntime` 为 false 时跳过），这是既有取舍；真实在线推理与浏览器界面操作仍需安装后人工实测。
 - **宿主侧观察（非本插件范围）**：同一次启动日志中 `dsh-unified-router` 报 `cannot get property "root" without inject`（Cordis 4.2 用 `ctx[Context.root]` 取代 `ctx.root` 的破坏性改动），并有会话 `system/message` 事件非 JSON 可序列化导致轮次失败的错误；`dsh-kiro-provider@0.1.4` 因 `engines.dsh: 0.2.2-rc.5` 被宿主拒绝加载。排查其它插件干扰时从这三条入手。
-
-

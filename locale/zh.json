@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Devin Provider",
-    "description": "在 DeepSeek Harness 中接入 Devin 订阅（浏览器 PKCE 登录、读取本机 devin CLI 登录、API Key 或凭据引用）。前往「设置 → Devin Provider」可管理多账号、查看每日/每周/ACU 额度与重置倒计时、同步账号模型目录、调整逐模型开关与参数，并配置 5 分钟提示词缓存保活。"
+    "description": "在「设置 → Devin Provider」接入 Devin：用一张卡跟随本机 CLI 登录，或用 PKCE、API Key、凭据引用管理独立账号。同步账号目录，设置模型参数、Fusion 搭配及提示词缓存保活；分别查看上游报告的额度与本机最近一次调用的费用估算。目录参考和本地估算不代表账号权限或账单。"
   }
 }

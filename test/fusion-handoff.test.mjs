@@ -5,12 +5,13 @@ import { DEFAULT_SERVER, PB, dec, fields } from '../src/pb.mjs';
 import { fusionCatalogOf, profileFor } from '../src/catalog.mjs';
 import { initialState } from '../src/state.mjs';
 
-function fixture({ returned = 'swe-2-1-medium', stopReason = 'completed', depth = 1, held = false } = {}) {
+function fixture({ returned = 'swe-2-1-medium', stopReason = 'completed', depth = 1, held = false, disabled = false } = {}) {
   const state = initialState();
   const owner = { id: 'account', authMode: 'api-key' };
   state.accounts.push(owner);
   state.activeAccountId = owner.id;
   state.fusion.account = { sidekick: 'swe-2-1' };
+  if (disabled) state.modelSettings.account = { 'swe-2-1': { enabled: false } };
   const { selection: fusion } = fusionCatalogOf(state, owner.id);
   const calls = [];
   const runs = new Map();
@@ -81,4 +82,15 @@ test('取消交接时等待子代理退出并回收模型绑定', async () => {
     assert.equal(f.activationDisposed(), true);
     assert.equal(f.runs.size, 0);
   } finally { f.cleanup(); }
+});
+
+test('所选副模型或宿主委派被停用时，不再向 Lead 广告不可执行的交接工具', async () => {
+  for (const options of [{ disabled: true }, { depth: 0 }]) {
+    const f = fixture(options);
+    try {
+      assert.equal(f.opts.when({ agent: f.parent, modelSelection: { provider: 'devin', model: 'fusion' } }), false);
+      await assert.rejects(f.tool.execute({ message: 'test' }, { agent: f.parent, signal: new AbortController().signal }), /不可交接/);
+      assert.equal(f.calls.length, 0);
+    } finally { f.cleanup(); }
+  }
 });
