@@ -1,7 +1,7 @@
 {
   "name": "dsh-devin-provider",
   "displayName": "Devin Provider",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "Devin subscription models for DeepSeek Harness: account-bound catalogs, Adaptive and Fusion routing, quota and request estimates.",
   "author": "KouzakiUmi",
   "repository": {
@@ -48,7 +48,7 @@
   },
   "engines": {
     "node": ">=22.19.0",
-    "dsh": "^0.2.3-alpha.2"
+    "dsh": "^0.2.3-alpha.2 || >=0.3.0-alpha.1 <0.3.1-0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -59,12 +59,12 @@
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.5",
     "@deepseek-ai/schemastery": "^3.18.4",
-    "@deepseek-ai/dsh-llm": "^0.2.3-alpha.2",
-    "@deepseek-ai/dsh-llm-pi-ai": "^0.2.3-alpha.2",
+    "@deepseek-ai/dsh-llm": "^0.2.3-alpha.2 || >=0.3.0-alpha.1 <0.3.1-0",
+    "@deepseek-ai/dsh-llm-pi-ai": "^0.2.3-alpha.2 || >=0.3.0-alpha.1 <0.3.1-0",
     "@earendil-works/pi-ai": ">=1.1.0 <2.0.0",
-    "@deepseek-ai/dsh-credentials": "^0.2.3-alpha.2",
-    "@deepseek-ai/dsh-launch-environment": "^0.2.3-alpha.2",
-    "@deepseek-ai/dsh-typert-protocol": "^0.2.3-alpha.2"
+    "@deepseek-ai/dsh-credentials": "^0.2.3-alpha.2 || >=0.3.0-alpha.1 <0.3.1-0",
+    "@deepseek-ai/dsh-launch-environment": "^0.2.3-alpha.2 || >=0.3.0-alpha.1 <0.3.1-0",
+    "@deepseek-ai/dsh-typert-protocol": "^0.2.3-alpha.2 || >=0.3.0-alpha.1 <0.3.1-0"
   },
   "dsh": {
     "bundle": {

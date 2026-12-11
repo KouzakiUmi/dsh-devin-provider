@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.1.11
+
+- 声明支持 DSH `0.3.0-alpha.1`：`engines.dsh` 追加 `>=0.3.0-alpha.1 <0.3.1-0`，0.2.3 档的声明保持不变。对照 `0.2.3-alpha.4 → 0.3.0-alpha.1` 升级指南，本插件使用的 `ctx.llm`、`ctx.credentials`、`ctx.launchEnvironment`、`dsh-typert-protocol` 与 `settings.section` 客户端槽均未改形状。
+
 ## 0.1.10
 
 - 修正旧模型筛选误隐藏新模型的问题：只有明确旧代才隐藏，已识别厂商的更新版本和未知家族默认可见；补充 GPT-6.3 Astra、Amazon Ergo 1.0、SWE-2 Flash 与 DeepSeek V4 Pro 等当前分支。

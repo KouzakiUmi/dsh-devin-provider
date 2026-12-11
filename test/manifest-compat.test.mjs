@@ -11,7 +11,7 @@ const CORE_PEERS = [
   '@deepseek-ai/dsh-launch-environment',
   '@deepseek-ai/dsh-typert-protocol'
 ];
-const CORE_RANGE = '^0.2.3-alpha.2';
+const CORE_RANGE = '^0.2.3-alpha.2 || >=0.3.0-alpha.1 <0.3.1-0';
 const PI_AI_RANGE = '>=1.1.0 <2.0.0';
 
 function parse(version) {
@@ -87,7 +87,10 @@ test('DSH Core peerDependencies cover the running 0.2.3-alpha.2 host', () => {
     }
   }
   assert.ok(!satisfies('0.2.2-rc.5', CORE_RANGE));
-  assert.ok(!satisfies('0.3.0', CORE_RANGE));
+  for (const version of ['0.3.0-alpha.1', '0.3.0']) {
+    assert.ok(satisfies(version, CORE_RANGE), version);
+  }
+  assert.ok(!satisfies('0.3.1', CORE_RANGE));
 });
 
 test('cordis, schemastery, and pi-ai peerDependencies match current DSH runtime', () => {

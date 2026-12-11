@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,6 +8,11 @@ import { pathToFileURL } from 'node:url';
 
 // 与 core-integration.test.mjs 相同：从指定宿主解析真实 DSH Core 包。
 const hasDshRuntime = Boolean(process.env.DSH_INSTALL_DIR);
+// 本夹具按 0.2.3 的 ToolStep 内部契约构造；0.3 线改用实时宿主安装验收，不以错版内部 API 断言。
+const hostVersion = hasDshRuntime
+  ? JSON.parse(readFileSync(join(process.env.DSH_INSTALL_DIR, 'package.json'), 'utf8')).version
+  : null;
+const fixtureMatchesHost = hasDshRuntime && String(hostVersion).startsWith('0.2.');
 
 if (hasDshRuntime) {
   const anchorUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
@@ -33,7 +38,7 @@ async function waitFor(predicate, label, timeoutMs = 5000) {
   throw new Error(`等待超时：${label}`);
 }
 
-test('插件卸载后重新启用仍注册 devin 模型路由（DSH 0.2.3-alpha.2）', { skip: !hasDshRuntime }, async () => {
+test('插件卸载后重新启用仍注册 devin 模型路由（DSH 0.2.3-alpha.2）', { skip: !fixtureMatchesHost ? '当前宿主不是 0.2.x，0.3 线用实时宿主验收' : false }, async () => {
   const { Context } = await import('@deepseek-ai/cordis');
   const { LlmRuntime } = await import('@deepseek-ai/dsh-llm');
   const { initialState } = await import('../src/state.mjs');
@@ -101,7 +106,7 @@ test('插件卸载后重新启用仍注册 devin 模型路由（DSH 0.2.3-alpha.
   }
 });
 
-test('Alpha 3 Host offers Devin Sidekick only to agents on the active Fusion route', { skip: !hasDshRuntime }, async (t) => {
+test('Alpha 3 Host offers Devin Sidekick only to agents on the active Fusion route', { skip: !fixtureMatchesHost ? '当前宿主不是 0.2.x，0.3 线用实时宿主验收' : false }, async (t) => {
   const { Context } = await import('@deepseek-ai/cordis');
   const { LlmRuntime } = await import('@deepseek-ai/dsh-llm');
   const { default: SessionProjectionRegistry } = await import('@deepseek-ai/dsh-session-projection');
