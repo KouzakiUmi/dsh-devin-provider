@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { CLI_VERSION, DEFAULT_SERVER, MODEL_CONFIGS_RPC, PB, dec, fields, metadata } from './pb.mjs';
 import { CORE_THINKING_LEVELS, FUSION_MODEL_ID, ROUTE_DISPLAY_NAME, ROUTE_ID, assertModelId } from './state.mjs';
 import { fusionRouteIndex, parseFusionRoute, selectFusionRoute } from './fusion-routes.mjs';
-import { isCurrentModelFamily } from './model-generations.mjs';
+import { isLegacyModelFamily, normalizeModelId } from './model-generations.mjs';
 
 export const snapshotData = JSON.parse(await readFile(new URL('./catalog-snapshot.json', import.meta.url), 'utf8'));
 
@@ -303,7 +303,7 @@ export function listed(families, images = {}, free = new Set(), prices = new Map
     const ids = [...new Set([defaultModel(f).id, ...Object.values(byLevel(f, ''))])];
     const sibling = fastSiblingOf(families, f)?.family;
     const imageIds = [...f.models.map((m) => m.id), ...(sibling?.models ?? []).map((m) => m.id)];
-    const isLegacy = !isCurrentModelFamily(f.uid);
+    const isLegacy = isLegacyModelFamily(f.uid) && f.models.every((m) => isLegacyModelFamily(m.id));
     add({
       id: f.uid,
       name: f.label,
@@ -326,7 +326,7 @@ export function listed(families, images = {}, free = new Set(), prices = new Map
         efforts: [],
         ...imageFor([m.id]),
         ...priceFor([m.id]),
-        legacy: isLegacy
+        legacy: isLegacyModelFamily(m.id)
       });
     }
   }
@@ -661,7 +661,7 @@ export function catalogStatus(state, accountId) {
     const adaptive = reportedAdaptive?.routerUid === 'adaptive' ? reportedAdaptive : undefined;
     const routesBound = Array.isArray(cached.fusionRoutes) && cached.fusionRoutesVersion === CLI_VERSION
       && cached.fusionServer === server;
-    const fusionRoutes = routesBound ? cached.fusionRoutes.filter(parseFusionRoute) : [];
+    const fusionRoutes = routesBound ? cached.fusionRoutes.filter((uid) => parseFusionRoute(uid)) : [];
     const fusionReported = routesBound && (current || fusionRoutes.length > 0);
     const fusionSource = fusionReported ? (current && accountSource(cached.fusionSource) ? cached.fusionSource : source) : 'unknown';
     const ids = new Set(families.flatMap((f) => f.models.map((m) => m.id)).concat(fusionRoutes));
@@ -772,11 +772,19 @@ export function getModelRows(state, accountId, status = catalogStatus(state, acc
 // snapshot can supply *candidate* combinations, never an account entitlement.
 export function fusionCatalogOf(state, accountId, status = catalogStatus(state, accountId)) {
   const latestOnly = state?.settings?.hideLegacyModels !== false;
-  const families = latestOnly ? status.families.filter((f) => isCurrentModelFamily(f.uid)) : status.families;
-  const ids = new Set(families.flatMap((f) => f.models.map((m) => m?.id)));
+  const families = latestOnly
+    ? status.families
+      .map((f) => ({ ...f, models: f.models.filter((m) => !isLegacyModelFamily(m.id)) }))
+      .filter((f) => f.models.length)
+    : status.families;
+  const ids = new Set(families.flatMap((f) => f.models.map((m) => normalizeModelId(m?.id))));
+  const knownIds = new Set([
+    ...families.flatMap((f) => [f.uid, ...(Array.isArray(f.aliases) ? f.aliases : [])]),
+    ...ids
+  ].map(normalizeModelId));
   const available = (uid) => {
-    const { lead, sidekick } = parseFusionRoute(uid);
-    const untiered = ({ uid, tier }) => tier ? uid.slice(0, -(tier.length + 1)) : uid;
+    const { lead, sidekick } = parseFusionRoute(uid, knownIds) ?? {};
+    const untiered = ({ uid, tier } = {}) => normalizeModelId(tier ? uid.slice(0, -(tier.length + 1)) : uid);
     return ids.has(untiered(lead)) && ids.has(untiered(sidekick));
   };
   let routes = [], source = 'unknown', availability = 'unknown';

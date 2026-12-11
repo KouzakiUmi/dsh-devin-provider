@@ -184,12 +184,62 @@ test('Fusion 默认只使用当前代，旧搭配在关闭筛选后恢复', () =
   s.fusion[s.activeAccountId] = { lead: 'claude-opus-5-5', sidekick: 'swe-2' };
   s.settings.hideLegacyModels = true;
   const filtered = fusionCatalogOf(s, s.activeAccountId);
-  assert.deepEqual(filtered.options.sidekicks.map((x) => x.id), ['swe-2-1', 'claude-sonnet-5-5', 'claude-haiku-5-5']);
+  assert.deepEqual(filtered.options.sidekicks.map((x) => x.id), ['swe-2-1', 'swe-2-flash', 'claude-sonnet-5-5', 'claude-haiku-5-5']);
   assert.equal(filtered.selection.config.sidekick, 'swe-2-1');
   assert.ok(filtered.options.leads.some((x) => x.id === 'gpt-6-2-sol'));
   assert.equal(s.fusion[s.activeAccountId].sidekick, 'swe-2');
   s.settings.hideLegacyModels = false;
   assert.equal(fusionCatalogOf(s, s.activeAccountId).selection.config.sidekick, 'swe-2');
+});
+
+test('Fusion 目录点分 UID 与连字符路由可以匹配', () => {
+  const s = fakeState();
+  const cached = s.catalogs[s.activeAccountId];
+  cached.catalogVersion = 2;
+  cached.catalogServer = DEFAULT_SERVER;
+  cached.families = [
+    { uid: 'claude-opus-5.5', label: 'Claude Opus 5.5', aliases: [], models: [
+      { id: 'claude-opus-5.5-medium', name: 'Medium', context: 200000, output: 128000 }
+    ] },
+    { uid: 'swe-2.1', label: 'SWE-2.1', aliases: [], models: [
+      { id: 'swe-2.1-medium', name: 'Medium', context: 262144, output: 65536 }
+    ] }
+  ];
+  cached.fusionRoutes = ['fusion-claude-opus-5-5-medium-sidekick-swe-2-1-medium'];
+  cached.fusionRoutesVersion = CLI_VERSION;
+  cached.fusionServer = DEFAULT_SERVER;
+  s.settings.hideLegacyModels = true;
+  const result = fusionCatalogOf(s, s.activeAccountId);
+  assert.equal(result.selection.routeUid, cached.fusionRoutes[0]);
+  assert.equal(result.selection.leadUid, 'claude-opus-5-5-medium');
+  assert.equal(result.selection.sidekickUid, 'swe-2-1-medium');
+});
+
+test('Fusion 不把型号名尾部 lightning 误判为快速档', () => {
+  const s = fakeState();
+  const cached = s.catalogs[s.activeAccountId];
+  cached.catalogVersion = 2;
+  cached.catalogServer = DEFAULT_SERVER;
+  cached.families = [
+    { uid: 'claude-opus-5-5', label: 'Claude Opus 5.5', aliases: [], models: [
+      { id: 'claude-opus-5-5-medium', name: 'Medium', context: 200000, output: 128000 }
+    ] },
+    { uid: 'nemotron-3-5-lightning', label: 'Nemotron 3.5 Lightning', aliases: [], models: [
+      { id: 'nemotron-3-5-lightning', name: 'Nemotron 3.5 Lightning', context: 200000, output: 128000 }
+    ] }
+  ];
+  const route = 'fusion-claude-opus-5-5-medium-sidekick-nemotron-3-5-lightning';
+  cached.fusionRoutes = [route];
+  cached.fusionRoutesVersion = CLI_VERSION;
+  cached.fusionServer = DEFAULT_SERVER;
+  s.settings.hideLegacyModels = true;
+  const parsed = parseFusionRoute(route, new Set(['claude-opus-5-5-medium', 'nemotron-3-5-lightning']));
+  assert.equal(parsed.sidekick.tier, '');
+  assert.equal(parsed.fast, false);
+  const result = fusionCatalogOf(s, s.activeAccountId);
+  assert.equal(result.selection.routeUid, route);
+  assert.equal(result.selection.sidekickUid, 'nemotron-3-5-lightning');
+  assert.equal(result.selection.fastAllowed, false);
 });
 
 test('Sidekick 分配用 field 6；子请求使用其专属模型和 cascadeId', async () => {

@@ -54,7 +54,7 @@ dsh plugin --profile web add "<tarball 的绝对路径>"
    - 按模型家族折叠展示（如 `swe-2`、`claude-opus-5-5`、`gpt-6-sol`），保留 `-fast`/`-priority` 等加速档位与无思考变体，并由 DSH 思考档位自动映射到对应变体 ID（含 DSH `off` ↔ Devin `none` 映射）。
    - 支持从 `GetCliModelConfigs`（及 `devin models list` 补全/回退）同步账号模型目录。内置参考清单不证明有权限、免费或某项能力不存在。
    - **Adaptive**：在当前账号目录明确列出时可选，由 Devin 逐次分配实际模型，不是 DSH 子代理。部分账号的 RPC 目录不包含该项，此时须在宿主提供官方 CLI（PATH 或插件配置 `devinCliPath` 的可执行文件绝对路径），再刷新目录。Desktop 用户可选随包的 **`devin` 编码代理**，不是 `devin-desktop` 编辑器启动器。选中后分配失败会报错，不会静默改用另一个模型。按底层模型的单价无法反推出 Adaptive 的结算价。
-   - 默认「仅显示最新代」：按插件随版本提供的厂商代际清单筛选，保留已核实的同代分支。不在 Devin 目录中的最新代不会被旧款替代；关闭开关可显示完整账号目录。筛选同时应用于聊天模型和 Fusion 搭配。
+   - 默认「仅显示最新代」：按插件随版本提供的厂商代际与版本阈值筛选，保留已核实的同代分支。只有明确旧代会被隐藏；新发布版本和未知家族默认可见，避免清单滞后误杀。关闭开关可显示完整账号目录。筛选同时应用于聊天模型和 Fusion 搭配。
    - 支持逐模型启用/停用，以及覆盖 `contextWindow`、`maxTokens`、`temperature`、`imageInput`、`toolsEnabled`、`reasoningEfforts` 与 `defaultReasoning`，并支持一键恢复默认。输出上限默认不超过上下文的 3/4，为大上下文模型保留 DSH 自动压缩所需的压力预算；手工设置更大的值会在有效调用时按该上限收敛并提示。
    - **Fusion**：从官方组合中选择 Lead 和 Sidekick。Lead 需要委派时，聊天显示交接卡片，并可打开 Sidekick 子会话查看工作过程；完成后 Lead 收到报告。交接需要 DSH 的本地 `spawn` 子代理后端，且副模型须在当前模型列表启用。
 4. **5 分钟提示词缓存保活（默认关闭）**

@@ -1,7 +1,7 @@
 {
   "name": "dsh-devin-provider",
   "displayName": "Devin Provider",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Devin subscription models for DeepSeek Harness: account-bound catalogs, Adaptive and Fusion routing, quota and request estimates.",
   "author": "KouzakiUmi",
   "repository": {

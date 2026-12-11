@@ -320,7 +320,7 @@ test('getModelRows sorts enabled models first and marks legacy models; profileFo
 
 });
 
-test('最新代晚于 Devin 目录时不拿旧款补位，旧缓存的推荐标记不影响结果', () => {
+test('已知旧代不补位，未知模型保持可见，旧缓存的推荐标记不影响结果', () => {
   const state = initialState();
   state.activeAccountId = 'a1';
   state.accounts = [{ id: 'a1' }];
@@ -330,10 +330,43 @@ test('最新代晚于 Devin 目录时不拿旧款补位，旧缓存的推荐标�
     state.catalogs.a1 = {
       source, families: ['glm-5-3', 'glm-5-3-flash', 'private-model'].map(family), recommendedIds: ['glm-5-3']
     };
-    assert.deepEqual(profileFor(state).models, []);
+    assert.deepEqual(profileFor(state).models.map((m) => m.id), ['private-model']);
     state.catalogs.a1.families.push(family('glm-5.4'));
-    assert.deepEqual(profileFor(state).models.map((m) => m.id), ['glm-5.4']);
+    assert.deepEqual(profileFor(state).models.map((m) => m.id), ['private-model', 'glm-5.4']);
     state.settings.hideLegacyModels = false;
     assert.deepEqual(profileFor(state).models.map((m) => m.id), ['glm-5-3', 'glm-5-3-flash', 'private-model', 'glm-5.4']);
   }
+});
+
+test('新发布和未知家族不会因最新代清单滞后被隐藏', () => {
+  const state = initialState();
+  state.activeAccountId = 'a1';
+  state.accounts = [{ id: 'a1' }];
+  const family = (uid) => ({ uid, label: uid, models: [{ id: uid, name: uid }] });
+  state.catalogs.a1 = {
+    source: 'remote',
+    families: ['gpt-6-3-astra', 'ergo-1-0', 'swe-2-flash', 'deepseek-v4-pro', 'private-model', 'glm-5-3'].map(family)
+  };
+  assert.deepEqual(profileFor(state).models.map((m) => m.id), [
+    'gpt-6-3-astra', 'ergo-1-0', 'swe-2-flash', 'deepseek-v4-pro', 'private-model'
+  ]);
+});
+
+test('family UID 较旧但实际变体为当前代时不以 UID 误隐藏', () => {
+  const state = initialState();
+  state.activeAccountId = 'a1';
+  state.accounts = [{ id: 'a1' }];
+  state.catalogs.a1 = {
+    source: 'remote',
+    families: [{
+      uid: 'claude-opus-4',
+      label: 'Claude Opus',
+      aliases: [],
+      models: [{ id: 'claude-opus-5-5-medium', name: 'Claude Opus 5.5 Medium', context: 200000, output: 128000 }]
+    }]
+  };
+  const [row] = getModelRows(state, 'a1');
+  assert.equal(row.legacy, false);
+  assert.deepEqual(profileFor(state).models.map((m) => m.id), ['claude-opus-4']);
+  assert.equal(variantFor(state.catalogs.a1.families, 'claude-opus-4', 'high'), 'claude-opus-5-5-medium');
 });

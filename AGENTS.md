@@ -73,9 +73,9 @@
 - pb/wire/adapter/index/catalog/state/manager/quota/keepalive/lease/defaults/oauth/cli/client 均已审查：凭据脱敏、accountId/路径穿越防护、PKCE state 校验、回调仅绑 127.0.0.1、HTML 转义、CLI spawn 无注入 + 隔离 home、状态锁 + 原子写齐全，未发现关键缺陷。
 - 先前两项疑似问题已定性：Claude「思考+摘要进 CoT」为 Devin 服务端多轮工具上下文行为（签名覆盖整段思考，须原样回放，不可拆分）；SWE-2 schema 写错为 magpie 插件侧问题，本插件目录/参数处理与参考实现一致。
 
-## 最新代模型筛选与已启用置顶
+## 旧代模型筛选与已启用置顶
 
-- **代际清单**：`src/model-generations.mjs` 是默认可见性的规则源。按厂商发布证据维护最新代及同代分支；不从 Devin 的推荐标记、账号目录最高版本或名称排序推断代际。账号缺少已核实的最新代时不回退，包括只有 GLM-5.3 的目录；新发布型号需在代际清单核验后随插件更新。
+- **代际规则**：`src/model-generations.mjs` 是默认可见性的规则源。按厂商发布证据维护当前代及同代分支，并用厂商版本阈值识别更晚版本；只有明确属于旧代的家族才标记 `legacy`。未知家族和新发布版本默认可见，不再因白名单滞后被误隐藏，也不从 Devin 的推荐标记或账号目录最高版本推断代际。
 - **设置与作用域**：沿用 `hideLegacyModels`（默认 `true`）与 `setHideLegacyModels`，不迁移账号偏好。普通模型设置页、路由注册和参数默认值使用 `getModelRows()` 发出的 `legacy` 标记；Fusion 在建索引前用同一清单筛选两侧实际存在的变体。关闭开关恢复完整目录。
 - **已启用模型置顶**：设置页稳定排序；非当前代只在完整目录展示，并可从筛选空态直接切换到完整目录。
 

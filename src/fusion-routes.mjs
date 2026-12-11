@@ -1,7 +1,9 @@
+import { normalizeModelId } from './model-generations.mjs';
+
 const EFFORTS = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const PART = /^([a-z0-9][a-z0-9.-]*?)(?:-(none|minimal|min|low|medium|high|xhigh|max))?(?:-(fast|priority|lightning))?$/;
 
-export function parseFusionRoute(uid) {
+export function parseFusionRoute(uid, knownIds = null) {
   if (typeof uid !== 'string') return null;
   const match = /^fusion-(.+)-sidekick-(.+)$/.exec(uid);
   if (!match) return null;
@@ -9,6 +11,15 @@ export function parseFusionRoute(uid) {
     const m = PART.exec(value);
     if (!m) return null;
     const [, id, effort = '', tier = ''] = m;
+    if (knownIds instanceof Set && knownIds.has(normalizeModelId(value))) {
+      const base = tier ? value.slice(0, -(tier.length + 1)) : value;
+      // An effort suffix or a known base + tier is a real fast variant. A bare
+      // known ID such as nemotron-3-5-lightning is the model name itself.
+      if (effort || (tier && knownIds.has(normalizeModelId(base)))) {
+        return { id, effort: effort === 'min' ? 'minimal' : effort, tier, uid: value };
+      }
+      return { id: value, effort: '', tier: '', uid: value };
+    }
     return { id, effort: effort === 'min' ? 'minimal' : effort, tier, uid: value };
   };
   const lead = part(match[1]);
@@ -22,12 +33,16 @@ const preferredEffort = (options, preferred) => options.includes(preferred) ? pr
   : options.includes('medium') ? 'medium' : options[0];
 
 export function fusionRouteIndex(routes, families) {
-  const models = new Map(families.flatMap((f) => f.models.map((m) => [m?.id, f])));
+  const models = new Map(families.flatMap((f) => f.models.map((m) => [normalizeModelId(m?.id), f])));
+  const knownIds = new Set([
+    ...families.flatMap((f) => [f.uid, ...(Array.isArray(f.aliases) ? f.aliases : [])]),
+    ...models.keys()
+  ].map(normalizeModelId));
   const standard = new Map();
   const fast = new Map();
   const modelByRole = new Map();
   for (const uid of routes) {
-    const route = parseFusionRoute(uid);
+    const route = parseFusionRoute(uid, knownIds);
     if (!route) continue;
     const { lead, sidekick } = route;
     const key = `${keyOf(lead)}:${keyOf(sidekick)}`;
@@ -37,7 +52,7 @@ export function fusionRouteIndex(routes, families) {
     }
     standard.set(key, route);
     for (const role of [lead, sidekick]) {
-      const family = models.get(role.uid);
+      const family = models.get(normalizeModelId(role.uid));
       if (family) modelByRole.set(role.id, family);
     }
   }
