@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.1.12
+
+- 补齐 DSH `0.3.0-alpha.1` 使用的 Cordis 与 Schemastery 预发布版本的 peer 声明，并扩展清单兼容性测试。
+
 ## 0.1.11
 
 - 声明支持 DSH `0.3.0-alpha.1`：`engines.dsh` 追加 `>=0.3.0-alpha.1 <0.3.1-0`，0.2.3 档的声明保持不变。对照 `0.2.3-alpha.4 → 0.3.0-alpha.1` 升级指南，本插件使用的 `ctx.llm`、`ctx.credentials`、`ctx.launchEnvironment`、`dsh-typert-protocol` 与 `settings.section` 客户端槽均未改形状。
