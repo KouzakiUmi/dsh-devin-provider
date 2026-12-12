@@ -98,9 +98,22 @@ test('cordis, schemastery, and pi-ai peerDependencies match current DSH runtime'
   assert.ok(satisfies('1.1.0', PI_AI_RANGE));
   assert.ok(satisfies('1.4.0', PI_AI_RANGE));
   assert.ok(satisfies('1.5.0', PI_AI_RANGE));
+  assert.ok(satisfies('1.9.0', PI_AI_RANGE));
   assert.ok(!satisfies('2.0.0', PI_AI_RANGE));
-  assert.equal(manifest.peerDependencies['@deepseek-ai/cordis'], '^4.0.5');
-  assert.equal(manifest.peerDependencies['@deepseek-ai/schemastery'], '^3.18.4');
+  const cordis = manifest.peerDependencies['@deepseek-ai/cordis'];
+  const schemastery = manifest.peerDependencies['@deepseek-ai/schemastery'];
+  assert.ok(satisfies('4.0.5', cordis));
+  assert.ok(satisfies('3.18.4', schemastery));
+  // DSH 0.2.3-alpha.4 and 0.3.0-alpha.1 pin different vendor builds.
+  // Use peer resolver defaults: these prereleases need explicit branches.
+  for (const version of ['4.2.0-alpha.3', '4.2.0-alpha.4']) {
+    assert.ok(satisfies(version, cordis), version);
+  }
+  for (const version of ['3.20.0-alpha.3', '3.20.0-alpha.4']) {
+    assert.ok(satisfies(version, schemastery), version);
+  }
+  assert.ok(!satisfies('5.0.0', cordis));
+  assert.ok(!satisfies('4.0.0', schemastery));
 });
 
 test('manifest version is a plain release version (no prerelease suffix)', () => {
