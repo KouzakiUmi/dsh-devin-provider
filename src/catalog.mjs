@@ -534,11 +534,12 @@ export async function fetchCliModelConfigs(key, server, fetchImpl = fetch, signa
 // ── Per-model defaults, overrides & Core projection ─────────────────────────────
 
 // DSH 的 compaction-basic 在 contextWindow - maxTokens - headroomTokens（默认 65536）<= 0 时
-// 判定目标模型没有压力预算，自动压缩和模型切换会直接失败。Devin 目录里 1M 上下文的
-// Fusion/新代模型输出上限也接近 1M，若原样声明就会触发该限制，因此为目录声明的输出上限
-// 预留至少 1/4 上下文给消息正文，并保证压力预算严格大于 0。
+// 判定目标模型没有压力预算，自动压缩和模型切换会直接失败；过高的默认输出预留也会
+// 挤占消息与压缩判定空间。因此默认输出上限不超过 128K（131072），同时仍受
+// completionBudgetTokens 约束，手工覆盖仍可在安全预算内按需调高。
 export const COMPLETION_CONTEXT_RATIO = 3 / 4;
 export const COMPACTION_HEADROOM_TOKENS = 65536;
+export const DEFAULT_MAX_OUTPUT_TOKENS = 131072;
 
 export function completionBudgetTokens(contextWindow) {
   const window = positiveInteger(contextWindow);
@@ -547,6 +548,13 @@ export function completionBudgetTokens(contextWindow) {
     1,
     Math.min(Math.floor(window * COMPLETION_CONTEXT_RATIO), window - COMPACTION_HEADROOM_TOKENS - 1)
   );
+}
+
+function defaultMaxOutputTokens(contextWindow, reportedOutput) {
+  const budget = completionBudgetTokens(contextWindow);
+  const cap = budget === undefined ? DEFAULT_MAX_OUTPUT_TOKENS : Math.min(DEFAULT_MAX_OUTPUT_TOKENS, budget);
+  const reported = positiveInteger(reportedOutput);
+  return reported === undefined ? cap : Math.min(reported, cap);
 }
 
 function coreEffortsFromDevin(effortsList) {
@@ -566,11 +574,7 @@ export function defaultReasoningFor(effortsMap, declared = null) {
 
 export function modelDefaults(entry) {
   const contextWindow = positiveInteger(entry?.context) ?? 200000;
-  const maxTokens = Math.min(
-    contextWindow,
-    positiveInteger(entry?.output) ?? 128000,
-    completionBudgetTokens(contextWindow)
-  );
+  const maxTokens = defaultMaxOutputTokens(contextWindow, entry?.output);
   const reasoningEfforts = coreEffortsFromDevin(entry?.efforts);
   const imageInput = entry?.image === true;
   return {
@@ -809,11 +813,7 @@ export function fusionCatalogOf(state, accountId, status = catalogStatus(state, 
 function fusionDescriptor(selection, status) {
   const lead = status.families.flatMap((f) => f.models).find((m) => m?.id === selection.leadUid);
   const contextWindow = positiveInteger(lead?.context) ?? 200000;
-  const maxTokens = Math.min(
-    contextWindow,
-    positiveInteger(lead?.output) ?? 128000,
-    completionBudgetTokens(contextWindow)
-  );
+  const maxTokens = defaultMaxOutputTokens(contextWindow, lead?.output);
   // A single profile is shared by standard and session-fast calls. Enable
   // images only when every selectable *combination UID* explicitly supports it.
   const routes = [selection.routeUid, selection.fastRouteUid].filter(Boolean);

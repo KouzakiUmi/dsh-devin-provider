@@ -4,6 +4,7 @@ import { PB } from '../src/pb.mjs';
 import {
   COMPACTION_HEADROOM_TOKENS,
   COMPLETION_CONTEXT_RATIO,
+  DEFAULT_MAX_OUTPUT_TOKENS,
   SNAPSHOT_FAMILIES,
   SNAPSHOT_FREE,
   SNAPSHOT_IMAGES,
@@ -243,20 +244,28 @@ test('per-model defaults, overrides, and profileFor filtering', () => {
   assert.equal(eff.imageInput, true);
 });
 
-test('为 DSH 自动压缩预留压力预算：输出上限不超过上下文 3/4', () => {
+test('为 DSH 自动压缩预留压力预算：默认输出上限不超过 128K，手动覆盖不超过上下文预算', () => {
   const defaults = modelDefaults({ context: 1048576, output: 1000000 });
+  assert.equal(DEFAULT_MAX_OUTPUT_TOKENS, 131072);
   assert.equal(completionBudgetTokens(1048576), Math.floor(1048576 * COMPLETION_CONTEXT_RATIO));
   assert.equal(defaults.contextWindow, 1048576);
-  assert.equal(defaults.maxTokens, completionBudgetTokens(1048576));
+  assert.equal(defaults.maxTokens, DEFAULT_MAX_OUTPUT_TOKENS);
+  assert.equal(modelDefaults({ context: 1048576, output: 384000 }).maxTokens, DEFAULT_MAX_OUTPUT_TOKENS);
+  assert.equal(modelDefaults({ context: 1048576 }).maxTokens, DEFAULT_MAX_OUTPUT_TOKENS);
+  assert.equal(modelDefaults({ context: 262144, output: 131072 }).maxTokens, 131072);
+  assert.equal(modelDefaults({ context: 262144, output: 65536 }).maxTokens, 65536);
   assert.ok(defaults.contextWindow - defaults.maxTokens > COMPACTION_HEADROOM_TOKENS, '须留出 compaction-basic 默认 headroom');
 
-  // 262144 边界：3/4 规则的 headroom 恰好等于 65536，不满足 Core 的严格大于，必须再收敛。
+  // 262144 边界：3/4 规则的 headroom 恰好等于 65536，不满足 Core 的严格大于，必须再收敛；默认仍不超过 128K。
   assert.equal(completionBudgetTokens(262144), 262144 - COMPACTION_HEADROOM_TOKENS - 1);
   const edge = modelDefaults({ context: 262144, output: 262144 });
+  assert.equal(edge.maxTokens, DEFAULT_MAX_OUTPUT_TOKENS);
   assert.ok(edge.contextWindow - edge.maxTokens > COMPACTION_HEADROOM_TOKENS);
+  assert.equal(modelDefaults({ context: 131072, output: 131072 }).maxTokens, completionBudgetTokens(131072));
 
-  // 已保存的超限值按预算收敛，普通输出上限不受影响。
-  assert.equal(effectiveModel(defaults, { maxTokens: 1000000 }).maxTokens, defaults.maxTokens);
+  // 已保存的手工超限值按 completionBudgetTokens 收敛，普通输出上限不受影响，合法高值可保留。
+  assert.equal(effectiveModel(defaults, { maxTokens: 1000000 }).maxTokens, completionBudgetTokens(1048576));
+  assert.equal(effectiveModel(defaults, { maxTokens: 262144 }).maxTokens, 262144);
   assert.equal(modelDefaults({ context: 200000, output: 128000 }).maxTokens, 128000);
   assert.equal(effectiveModel(modelDefaults({ context: 200000, output: 128000 }), { maxTokens: 140000 }).maxTokens, 134463);
 
@@ -268,10 +277,20 @@ test('为 DSH 自动压缩预留压力预算：输出上限不超过上下文 3/
   assert.ok(row.effective.maxTokens < 1048576);
   assert.match(row.settingsWarning ?? '', /自动压缩预留空间/);
 
-  state.fusion.a1 = { lead: 'claude-opus-5-5', leadEffort: 'medium', sidekick: 'swe-2-1', sidekickEffort: 'medium' };
-  const profile = profileFor(state);
-  assert.ok(profile.models.some((m) => m.id === 'fusion'));
-  for (const model of profile.models) {
+  state.fusion.a1 = { lead: 'gemini-4-neon', leadEffort: 'medium', sidekick: 'swe-2-1', sidekickEffort: 'medium' };
+  const overriddenProfile = profileFor(state);
+  const fusion = overriddenProfile.models.find((m) => m.id === 'fusion');
+  assert.ok(fusion);
+  assert.equal(fusion.maxTokens, DEFAULT_MAX_OUTPUT_TOKENS);
+  for (const model of overriddenProfile.models) {
+    assert.ok(model.contextWindow > model.maxTokens, `${model.id} 缺少消息预算`);
+    assert.ok(model.contextWindow - model.maxTokens > COMPACTION_HEADROOM_TOKENS, `${model.id} 缺少压缩压力预算`);
+  }
+
+  delete state.modelSettings.a1;
+  const defaultProfile = profileFor(state);
+  for (const model of defaultProfile.models) {
+    assert.ok(model.maxTokens <= DEFAULT_MAX_OUTPUT_TOKENS, `${model.id} 默认输出应不超过 128K`);
     assert.ok(model.contextWindow > model.maxTokens, `${model.id} 缺少消息预算`);
     assert.ok(model.contextWindow - model.maxTokens > COMPACTION_HEADROOM_TOKENS, `${model.id} 缺少压缩压力预算`);
   }
