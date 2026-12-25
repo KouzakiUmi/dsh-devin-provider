@@ -79,7 +79,7 @@ dsh plugin --profile web add "<tarball 的绝对路径>"
 
 ## 使用条件
 
-- **DSH Core**：`^0.2.3-alpha.2`；`@earendil-works/pi-ai`：`>=1.1.0 <2.0.0`。兼容性以目标进程实际加载的 Core 及其导出类型为准。
+- **DSH Core**：最低 `0.2.3-alpha.2`（无宿主版本上限；新 Core 仍需运行时回归验证）；`@earendil-works/pi-ai`：`>=1.1.0 <2.0.0`。兼容性以目标进程实际加载的 Core 及其导出类型为准。
 - **Node.js**：`>=22.19.0`（DSH 0.2.3 自身要求 Node 24.22.3 或 26.13.1）。
 - **账号**：可用的 Devin 订阅；`cli` 方式需本机已用 `devin auth login` 登录。
 - 工作区验证覆盖静态检查、构建产物校验、单元测试与 Core 兼容性探针；在线推理与浏览器界面操作不在仓库 CI 覆盖范围内。
