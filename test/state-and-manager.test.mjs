@@ -202,6 +202,79 @@ test('DevinOAuth PKCE roundtrip exchanges callback code and settles cleanly', as
   oauth.dispose();
 });
 
+test('DevinOAuth rejects a concurrent start() issued before the first listen resolves', async () => {
+  const oauth = new DevinOAuth({
+    fetchImpl: async () => Response.json({ sessionToken: 'devin-session-token$concurrent' }),
+    onSuccess: async () => {}
+  });
+  // Fire both starts in the same tick: the first must reserve synchronously,
+  // so the second hits the busy guard instead of binding a second listener.
+  const first = oauth.start({ accountId: 'devin-1', revision: 'rev-1' });
+  const second = oauth.start({ accountId: 'devin-1', revision: 'rev-1' });
+  await assert.rejects(second, /已有登录流程正在进行/);
+  const started = await first;
+  assert.equal(started.state, 'waiting');
+  assert.equal(oauth.status().state, 'waiting');
+  const cancelled = oauth.cancel(started.jobId);
+  assert.equal(cancelled.state, 'cancelled');
+  oauth.dispose();
+});
+
+test('DevinOAuth does not revive a job cancelled or disposed while listen is in flight', async () => {
+  for (const stop of ['cancel', 'dispose']) {
+    const oauth = new DevinOAuth({ onSuccess: async () => {} });
+    const pending = oauth.start({ accountId: 'devin-1', revision: 'rev-1' });
+    oauth[stop]();
+    const settled = await pending;
+    assert.notEqual(settled.state, 'waiting', stop);
+    if (stop === 'cancel') assert.equal(settled.state, 'cancelled');
+    assert.equal(oauth.server, null, stop);
+    assert.equal(oauth.timer, null, stop);
+    oauth.dispose();
+  }
+});
+
+test('saveSettings with only one field preserves cacheKeepalive and serverUrl', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'devin-partial-settings-'));
+  try {
+    const statePath = join(dir, 'state.json');
+    await writeFile(statePath, JSON.stringify({
+      version: 1,
+      accounts: [{ id: 'a1', label: 'A1', authMode: 'api-key', credentialStored: true }],
+      activeAccountId: 'a1',
+      enabled: true,
+      settings: {
+        cacheKeepalive: { enabled: true, intervalSec: 200, maxPings: 4 },
+        serverUrl: 'https://custom.example',
+        hideLegacyModels: true
+      },
+      catalogs: {},
+      modelSettings: {},
+      fusion: {},
+      fastSessions: {}
+    }), 'utf8');
+    const controller = new DevinController({
+      statePath,
+      readGrant: async () => ({ key: 'cog_k' }),
+      writeGrant: async () => {},
+      deleteGrant: async () => {}
+    });
+    controller.onChange = async () => {};
+    await controller.store.load();
+    const snap = await controller.invoke({
+      op: 'saveSettings',
+      revision: revision(controller.store.current),
+      settings: { hideLegacyModels: false }
+    });
+    assert.equal(snap.settings.hideLegacyModels, false);
+    assert.deepEqual(snap.settings.cacheKeepalive, { enabled: true, intervalSec: 200, maxPings: 4 });
+    assert.equal(snap.settings.serverUrl, 'https://custom.example');
+    controller.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('saveAccount rejects unsafe account ids and server URLs', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'devin-guard-'));
   try {

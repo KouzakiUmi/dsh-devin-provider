@@ -60,22 +60,35 @@ export class DevinOAuth {
     const challenge = createHash('sha256').update(verifier).digest('base64url');
     const ctl = new AbortController();
     this.controller = ctl;
+    // Reserve synchronously, before any await: a second start() in the same tick
+    // must hit the busy guard instead of binding a second callback listener.
+    this.current = {
+      jobId,
+      accountId,
+      state: 'launching',
+      message: '正在启动本地回调并生成 Devin 登录链接…',
+      url: null
+    };
 
+    let serverHandle = null;
+    let timerHandle = null;
     const cleanup = () => {
-      if (this.timer) {
-        clearTimeout(this.timer);
-        this.timer = null;
+      if (timerHandle) {
+        clearTimeout(timerHandle);
+        if (this.timer === timerHandle) this.timer = null;
+        timerHandle = null;
       }
-      if (this.server) {
-        const s = this.server;
-        this.server = null;
+      if (serverHandle) {
+        const s = serverHandle;
+        if (this.server === s) this.server = null;
+        serverHandle = null;
         setTimeout(() => {
           try {
             s.close();
           } catch {}
         }, 300).unref?.();
       }
-      this.controller = null;
+      if (this.controller === ctl) this.controller = null;
     };
 
     let redirect = '';
@@ -117,10 +130,27 @@ export class DevinOAuth {
       }
     });
 
-    await new Promise((resolve, reject) => {
-      httpServer.once('error', reject);
-      httpServer.listen(0, '127.0.0.1', resolve);
-    });
+    try {
+      await new Promise((resolve, reject) => {
+        httpServer.once('error', reject);
+        httpServer.listen(0, '127.0.0.1', resolve);
+      });
+    } catch (err) {
+      if (!ctl.signal.aborted && this.current.jobId === jobId) {
+        this.current = { jobId, accountId, state: 'error', message: '本地回调启动失败，请重试。', url: null };
+      }
+      if (this.controller === ctl) this.controller = null;
+      throw err;
+    }
+    serverHandle = httpServer;
+    // Cancel/dispose may have run while listen was in flight; do not resurrect
+    // a dead job by overwriting its terminal state. Both abort this job's signal
+    // but keep its jobId, so the signal is what has to be checked.
+    if (ctl.signal.aborted) {
+      try { httpServer.close(); } catch {}
+      if (this.controller === ctl) this.controller = null;
+      return this.status();
+    }
     this.server = httpServer;
     redirect = `http://127.0.0.1:${httpServer.address().port}/callback`;
 
@@ -141,13 +171,14 @@ export class DevinOAuth {
       url: authorizeUrl
     };
 
-    this.timer = setTimeout(() => {
+    timerHandle = setTimeout(() => {
       if (this.current.jobId !== jobId) return;
       this.current = { jobId, accountId, state: 'error', message: '登录超时（10 分钟），请重试。', url: null };
       ctl.abort();
       cleanup();
     }, SIGN_IN_TIMEOUT_MS);
-    this.timer.unref?.();
+    timerHandle.unref?.();
+    this.timer = timerHandle;
 
     return this.status();
   }
