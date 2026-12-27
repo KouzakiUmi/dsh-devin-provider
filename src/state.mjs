@@ -437,6 +437,9 @@ export class StateStore {
         if (beforeCommit) await beforeCommit();
         await rename(temp, this.path);
         this.diskRevision = revision(next);
+        // Commit in-memory state inside the try, next to the disk revision:
+        // if lock cleanup in finally throws, disk and memory must still agree.
+        this.current = next;
       } catch (error) {
         await rm(temp, { force: true }).catch(() => {});
         throw error;
@@ -444,7 +447,6 @@ export class StateStore {
         await lock.close();
         await rm(lockPath, { force: true });
       }
-      this.current = next;
       return next;
     });
     this.queue = operation.catch(() => {});

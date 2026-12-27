@@ -1045,9 +1045,15 @@ export class DevinController {
           ? (next.settings?.hideLegacyModels !== false)
           : s.hideLegacyModels;
         if (typeof nextHideLegacy !== 'boolean') throw new Error('过滤老旧模型开关必须是布尔值');
+        // Omitted fields keep their current value, matching hideLegacyModels:
+        // a partial saveSettings must not silently reset keepalive or the server.
         next.settings = {
-          cacheKeepalive: normalizeKeepaliveSettings(s.cacheKeepalive),
-          serverUrl: normalizeServerUrl(s.serverUrl),
+          cacheKeepalive: s.cacheKeepalive === undefined
+            ? next.settings?.cacheKeepalive ?? normalizeKeepaliveSettings(undefined)
+            : normalizeKeepaliveSettings(s.cacheKeepalive),
+          serverUrl: s.serverUrl === undefined
+            ? next.settings?.serverUrl ?? ''
+            : normalizeServerUrl(s.serverUrl),
           hideLegacyModels: nextHideLegacy
         };
       } else if (op === 'setHideLegacyModels') {
